@@ -1,0 +1,7 @@
+# Pinned, tested dependency set (see pyproject.toml for the same pins).
+# Python >= 3.11 is required (driven by mornye==2.0.6).
+aiogram==3.32.0
+aiohttp-socks==0.9.2
+aiosqlite==0.22.1
+mornye==2.0.6
+python-dotenv==1.2.2

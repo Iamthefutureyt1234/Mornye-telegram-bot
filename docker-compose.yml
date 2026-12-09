@@ -1,0 +1,24 @@
+# Private single-instance deployment example.
+#
+# ONLY ONE replica may poll with a given bot token: Telegram rejects a second
+# poller with 409 Conflict.  Do not scale this service.
+services:
+  mornye-bot:
+    build: .
+    image: mornye-telegram-bot:0.1.0
+    container_name: mornye-bot
+    restart: unless-stopped
+    # Secrets come from the environment, never from the image:
+    #   cp .env.example .env  (fill in TELEGRAM_BOT_TOKEN, ALLOWED_TELEGRAM_USER_IDS)
+    env_file:
+      - .env
+    environment:
+      DATABASE_PATH: /app/data/bot.sqlite3
+      DOWNLOAD_TEMP_DIR: /app/data/tmp
+      MORNYE_CONFIG_DIR: /app/data/mornye
+    volumes:
+      # All durable state: bot database + Mornye extensions/state/cache.
+      - ./data:/app/data
+    # Explicit single instance (documented for anyone tempted to scale it).
+    deploy:
+      replicas: 1
