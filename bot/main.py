@@ -1,0 +1,243 @@
+"""Application wiring, startup recovery and graceful shutdown.
+
+Run with ``python -m bot``.  Startup order matters:
+
+1. load ``.env`` (if present) into the environment - real environment
+   variables always win - then validate configuration (fail fast with an
+   operator-facing message),
+2. configure logging (before Mornye import so it sees a host setup),
+3. open the database, apply migrations, mark stale 'running' work as
+   'interrupted' and purge leftover temp files,
+4. build the Mornye adapter (points MORNYE_DATA_DIR at MORNYE_CONFIG_DIR)
+   and install operator-supplied local extension archives,
+5. start the single worker and the single long-polling loop.
+
+Shutdown (SIGINT/SIGTERM): aiogram's ``start_polling`` stops accepting
+updates; the worker then finishes the running item within the grace period
+or marks it 'interrupted'; adapters, the Telegram session and the database
+are closed; the temp directory is purged again.
+
+Only ONE process may poll with a given bot token (Telegram rejects a second
+poller) - this project is single-instance by design.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import sys
+from pathlib import Path
+
+from aiogram.exceptions import TelegramUnauthorizedError
+from aiogram.types import BotCommand
+
+import bot
+from bot.config import ConfigurationError, load_config
+from bot.db import open_database
+from bot.delivery import TelegramDelivery, authorize_bot, build_bot
+from bot.handlers import build_dispatcher
+from bot.logsetup import setup_logging
+from bot.mornye import RealMornyeAdapter
+from bot.repo import Repository
+from bot.service import JobService
+from bot.worker import Worker, purge_temp_dir
+
+
+def _load_env_file() -> bool:
+    """Load ``.env`` from the working directory when present.
+
+    The path is explicit (the CWD ``.env``) so no ``.env`` from some parent
+    directory is ever picked up by accident, and ``python-dotenv`` never
+    overrides variables that already exist in the real environment, so
+    container-provided values keep precedence.  Returns whether a file was
+    found.  The ``setup.py`` wizard writes this file.
+    """
+    try:
+        from dotenv import load_dotenv
+
+        return load_dotenv(dotenv_path=Path.cwd() / ".env")
+    except ImportError:  # pragma: no cover - dependency missing
+        return False
+
+
+logger = logging.getLogger("bot.main")
+
+
+async def _startup_failure(adapter, bot_instance, repo) -> None:
+    """Close everything opened before the Telegram check failed."""
+    await adapter.aclose()
+    await bot_instance.session.close()
+    await repo.close()
+
+
+COMMAND_DESCRIPTIONS = (
+    ("start", "What this bot is, privacy and access"),
+    ("help", "Commands and supported links"),
+    ("settings", "Your preferences (audio quality)"),
+    ("queue", "Your active and pending jobs"),
+    ("history", "Your recent finished jobs"),
+    ("cancel", "Cancel a pending job: /cancel <job id>"),
+)
+
+
+async def main() -> None:
+    # ---- 1. configuration ------------------------------------------------
+    env_loaded = _load_env_file()
+    try:
+        cfg = load_config()
+    except ConfigurationError as exc:
+        print(f"Configuration problem:\n\n{exc}", file=sys.stderr)
+        hint = (
+            "The values are already in .env - install the pinned requirements "
+            "(python-dotenv missing?) so it can be loaded."
+            if env_loaded
+            else "No .env file was found. Run 'python setup.py' to create one "
+            "interactively, or copy .env.example to .env and fill it in."
+        )
+        print(f"\n{hint} Then start again.", file=sys.stderr)
+        raise SystemExit(2)
+
+    setup_logging(
+        cfg.log_level,
+        secrets=(cfg.telegram_bot_token,)
+        + ((cfg.telegram_proxy_url,) if cfg.telegram_proxy_url else ()),
+    )
+    logger.info("starting mornye-telegram-bot %s (single instance)", bot.__version__)
+    if cfg.telegram_proxy_url:
+        # The URL itself is never logged - it may contain credentials.
+        logger.info("Telegram traffic is routed through the configured proxy")
+
+    cfg.download_temp_dir.mkdir(parents=True, exist_ok=True)
+    cfg.mornye_config_dir.mkdir(parents=True, exist_ok=True)
+
+    # ---- 2. persistence + startup recovery --------------------------------
+    database = await open_database(cfg.database_path)
+    repo = Repository(database)
+    marked_parents, marked_items = await repo.startup_recover()
+    if marked_parents or marked_items:
+        logger.info(
+            "startup recovery marked %d parent(s) / %d item(s) interrupted",
+            marked_parents,
+            marked_items,
+        )
+    purged = purge_temp_dir(cfg.download_temp_dir)
+    if purged:
+        logger.info("purged %d leftover temp file(s) from a previous run", purged)
+
+    # ---- 3. Mornye adapter ------------------------------------------------
+    adapter = RealMornyeAdapter(
+        output_dir=cfg.download_temp_dir,
+        config_dir=cfg.mornye_config_dir,
+        services=cfg.mornye_services,
+        registries=cfg.mornye_registries,
+        local_extensions=cfg.mornye_local_extensions,
+        timeout_s=cfg.mornye_timeout_s,
+    )
+    if cfg.mornye_registries:
+        logger.info(
+            "mornye registry sync enabled for %d URL(s) - extensions are "
+            "installed/updated from them when the first job runs",
+            len(cfg.mornye_registries),
+        )
+    if cfg.mornye_local_extensions:
+        installed = await asyncio.to_thread(adapter.prepare_extensions)
+        if installed:
+            logger.info(
+                "installed %d local extension(s): %s",
+                len(installed),
+                ", ".join(installed),
+            )
+    if not adapter.metadata_ready():
+        logger.warning(
+            "no Mornye metadata extensions detected - link resolution will "
+            "fail until extensions are installed. Run 'python setup.py' and "
+            "pick a registry URL or a local extensions folder "
+            "(README: 'Mornye installation and extension selection')"
+        )
+
+    # ---- 4. Telegram + services -------------------------------------------
+    bot_instance = build_bot(cfg.telegram_bot_token, proxy=cfg.telegram_proxy_url)
+    try:
+        me = await authorize_bot(bot_instance, attempts=cfg.telegram_connect_retries)
+    except TelegramUnauthorizedError:
+        logger.error("Telegram rejected the bot token - check TELEGRAM_BOT_TOKEN.")
+        await _startup_failure(adapter, bot_instance, repo)
+        raise SystemExit(3)
+    except Exception as exc:
+        logger.error(
+            "could not reach Telegram after %d attempt(s): %s",
+            max(1, cfg.telegram_connect_retries),
+            exc,
+        )
+        if cfg.telegram_proxy_url is None:
+            logger.error(
+                "Telegram was contacted directly and never answered. If "
+                "api.telegram.org is blocked or degraded on this network "
+                "(a common cause of 'Bad Gateway'), set TELEGRAM_PROXY_URL in "
+                ".env - e.g. socks5://127.0.0.1:1080 for a local proxy - and "
+                "restart. See README 'Running behind a filtered network'."
+            )
+        else:
+            logger.error(
+                "The configured TELEGRAM_PROXY_URL did not get through to "
+                "Telegram either - check that the proxy is running and "
+                "reachable from this machine."
+            )
+        logger.error(
+            "Transient Telegram-side 502s also happen; retrying in a few "
+            "minutes usually works. Increase patience with "
+            "TELEGRAM_CONNECT_RETRIES."
+        )
+        await _startup_failure(adapter, bot_instance, repo)
+        raise SystemExit(3)
+    logger.info("authorized as @%s", me.username)
+
+    delivery = TelegramDelivery(bot_instance)
+    service = JobService(repo, adapter, cfg)
+    worker = Worker(repo, adapter, delivery, cfg)
+    service.bind_worker(worker)
+    dispatcher = build_dispatcher(cfg, service)
+
+    try:
+        await bot_instance.set_my_commands(
+            [
+                BotCommand(command=command, description=description)
+                for command, description in COMMAND_DESCRIPTIONS
+            ]
+        )
+    except Exception:
+        logger.warning("could not register command list with Telegram", exc_info=True)
+
+    # ---- 5. run ------------------------------------------------------------
+    worker_task = asyncio.create_task(worker.run_forever(), name="mornye-worker")
+    logger.info("bot is up (long polling); jobs, prefs and history in %s", cfg.database_path)
+    try:
+        await dispatcher.start_polling(
+            bot_instance,
+            allowed_updates=["message", "callback_query"],
+        )
+    finally:
+        logger.info("polling stopped - shutting down")
+        await worker.stop(cfg.shutdown_grace_s)
+        try:
+            await asyncio.wait_for(worker_task, timeout=cfg.shutdown_grace_s + 10)
+        except TimeoutError:
+            worker_task.cancel()
+            await asyncio.gather(worker_task, return_exceptions=True)
+        await adapter.aclose()
+        await bot_instance.session.close()
+        await repo.close()
+        purge_temp_dir(cfg.download_temp_dir)
+        logger.info("shutdown complete")
+
+
+def run() -> None:
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        # aiogram handles SIGINT internally; this is just belt and braces.
+        pass
+
+
+if __name__ == "__main__":
+    run()

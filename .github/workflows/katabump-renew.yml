@@ -1,0 +1,64 @@
+name: KataBump auto-renew
+
+# KataBump free servers expire every 4 days and renewal is manual. This
+# workflow renews the server every 2 days (the renewal window opens 2 days
+# before expiry), so a missed run can still be caught by the next one.
+#
+# Required repository secrets (Settings -> Secrets and variables -> Actions):
+#   KATABUMP_EMAIL, KATABUMP_PASSWORD, KATABUMP_SERVER_ID
+# Optional notification secrets:
+#   RENEW_NOTIFY_BOT_TOKEN, RENEW_NOTIFY_CHAT_ID
+
+on:
+  schedule:
+    - cron: "0 6 */2 * *" # every 2 days at 06:00 UTC
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+concurrency:
+  group: katabump-renew
+  cancel-in-progress: false
+
+jobs:
+  renew:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install renewal dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install seleniumbase requests
+          seleniumbase install chromedriver
+
+      - name: Renew the server
+        env:
+          KATABUMP_EMAIL: ${{ secrets.KATABUMP_EMAIL }}
+          KATABUMP_PASSWORD: ${{ secrets.KATABUMP_PASSWORD }}
+          KATABUMP_SERVER_ID: ${{ secrets.KATABUMP_SERVER_ID }}
+          RENEW_NOTIFY_BOT_TOKEN: ${{ secrets.RENEW_NOTIFY_BOT_TOKEN }}
+          RENEW_NOTIFY_CHAT_ID: ${{ secrets.RENEW_NOTIFY_CHAT_ID }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb
+          xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" \
+            python deploy/katabump/renew_katabump.py
+
+      # GitHub disables scheduled workflows in repositories without commits
+      # for 60 days; touching a timestamp file keeps the schedule alive.
+      - name: Keep the schedule alive
+        if: always()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          date -u +"%Y-%m-%dT%H:%M:%SZ" > deploy/katabump/.last-renew-run
+          git add deploy/katabump/.last-renew-run
+          git diff --cached --quiet || git commit -m "chore(ci): katabump renew run $(date -u +%Y-%m-%d)"
+          git push
