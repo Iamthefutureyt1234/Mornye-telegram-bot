@@ -25,15 +25,17 @@ from typing import TYPE_CHECKING
 from bot import ui
 from bot.config import AppConfig
 from bot.delivery import DeliveryError
+from bot.cards import PRIORITY_PERCENT
 from bot.models import (
     DownloadOutcome,
     ErrorCategory,
     ItemJob,
     JobStatus,
     ParentJob,
-    QueueRow,
     ResolvedItem,
+    TransferProgress,
 )
+from bot.notify import TerminalNotifier
 from bot.mornye import AdapterError, ItemDownloadRequest, MornyeAdapter
 from bot.repo import Repository
 
@@ -41,6 +43,11 @@ if TYPE_CHECKING:
     from bot.delivery import TelegramDelivery
 
 logger = logging.getLogger(__name__)
+
+#: Bounded document-send attempts; a Telegram 429 is retryable and must
+#: never terminal-fail a finished download (exhaustion requeues instead).
+MAX_DELIVERY_ATTEMPTS = 4
+_DELIVERY_BACKOFF_S = (2.0, 5.0, 10.0)
 
 
 def purge_temp_dir(path: Path) -> int:
@@ -72,6 +79,7 @@ class Worker:
         delivery: TelegramDelivery,
         cfg: AppConfig,
         cards=None,
+        sleep=None,
     ) -> None:
         self._repo = repo
         self._adapter = adapter
@@ -81,6 +89,10 @@ class Worker:
             from bot.cards import CardEditor
             cards = CardEditor(repo, delivery)
         self.cards = cards
+        self._sleep = sleep or asyncio.sleep
+        self.notifier = TerminalNotifier(repo, delivery, cards, sleep=self._sleep)
+        self._delivery_cooldown_until: dict[str, float] = {}
+        self._background_tasks: set[asyncio.Task] = set()
         self._wake = asyncio.Event()
         self._stop = asyncio.Event()
         self._stopping = False
@@ -134,6 +146,14 @@ class Worker:
                     pass
             except asyncio.CancelledError:  # pragma: no cover - defensive
                 pass
+        for bg in list(self._background_tasks):
+            bg.cancel()
+        await self.cards.drain()
+
+    def _spawn(self, coro) -> None:
+        task = asyncio.create_task(coro)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
 
     # ------------------------------------------------------------------
     # main loop
@@ -166,7 +186,13 @@ class Worker:
                 return False
             await self._expand(parent)
             return True
-        pair = await self._repo.next_queued_item()
+        now = asyncio.get_running_loop().time()
+        cooled = tuple(
+            pid for pid, until in self._delivery_cooldown_until.items() if until > now
+        )
+        for pid in [pid for pid, until in self._delivery_cooldown_until.items() if until <= now]:
+            del self._delivery_cooldown_until[pid]
+        pair = await self._repo.next_queued_item(exclude_parent_ids=cooled)
         if pair is None:
             return False
         if self._stopping:
@@ -195,8 +221,7 @@ class Worker:
             )
             await self._repo.fail_parent(parent.id, exc.category.value, exc.safe_message)
             self.cards.set_phase(parent.id, "failed", category=exc.category.value)
-            await self.cards.request_render(parent.id, terminal=True)
-            await self._terminal_message(parent, exc.category.value)
+            await self.notifier.notify_parent(parent.id, category=exc.category.value)
             return
         except asyncio.CancelledError:  # pragma: no cover - defensive
             raise
@@ -204,18 +229,31 @@ class Worker:
             logger.exception("job %s resolution crashed", parent.id)
             await self._repo.fail_parent(parent.id, "internal_error", "Resolution crashed.")
             self.cards.set_phase(parent.id, "failed", category="internal_error")
-            await self.cards.request_render(parent.id, terminal=True)
-            await self._terminal_message(parent, "internal_error")
+            await self.notifier.notify_parent(parent.id, category="internal_error")
             return
 
         items = [ResolvedItem(ref=r.ref, title=r.title, performer=r.performer, duration_s=r.duration_s) for r in resolution.items]
+        if len(items) > self._cfg.max_tracks_per_parent:
+            # Album/playlist cap: nothing is queued, friendly Persian card.
+            logger.warning(
+                "job %s over track cap: %d > %d", parent.id, len(items),
+                self._cfg.max_tracks_per_parent,
+            )
+            await self._repo.fail_parent(
+                parent.id,
+                ErrorCategory.TOO_MANY_TRACKS.value,
+                f"{len(items)} tracks over cap {self._cfg.max_tracks_per_parent}",
+            )
+            self.cards.set_phase(parent.id, "failed", category="too_many_tracks")
+            await self.notifier.notify_parent(parent.id, category="too_many_tracks")
+            return
         stored = await self._repo.set_parent_expansion(
             parent.id, resolution.kind, resolution.title, items
         )
         if not stored:
             # The request was cancelled while the link was being resolved.
             logger.info("job %s was cancelled during resolution; dropping result", parent.id)
-            await self.cards.request_render(parent.id, terminal=True)
+            await self.notifier.notify_parent(parent.id)
             return
         elapsed = asyncio.get_running_loop().time() - started
         logger.info(
@@ -239,6 +277,7 @@ class Worker:
         if item.cancel_requested or parent.cancel_requested:
             await self._repo.request_cancel_item(item.id)
             logger.info("item %s skipped (cancel requested before start)", item.id)
+            await self._after_item_safe(parent)
             return
         if not await self._repo.begin_item(item.id):
             return  # cancelled or already picked elsewhere
@@ -274,12 +313,23 @@ class Worker:
         await self.cards.request_render(parent.id)
         try:
             quality = await self._repo.get_pref(parent.user_id, "quality", "LOSSLESS") or "LOSSLESS"
+
+            def on_download_progress(sample: TransferProgress) -> None:
+                if self.cards.set_progress(
+                    parent.id, sample,
+                    current_title=item.title, performer=item.performer,
+                ):
+                    self._spawn(
+                        self.cards.request_render(parent.id, priority=PRIORITY_PERCENT)
+                    )
+
             outcome = await self._adapter.download(
                 ItemDownloadRequest(
                     ref=item.remote_ref,
                     title=item.title,
                     performer=item.performer,
                     quality=quality,
+                    on_progress=on_download_progress,
                 )
             )
             file_path = outcome.file_path
@@ -301,17 +351,88 @@ class Worker:
                 return
 
             filename = ui.upload_filename(item, outcome)
-            caption = ui.upload_caption(item, quality, outcome)
+            counts = await self._repo.item_counts(parent.id)
+            fresh_parent = await self._repo.get_parent(parent.id) or parent
+            caption = ui.upload_caption(
+                item, quality, outcome, parent=fresh_parent, total_items=counts.total
+            )
             self.cards.set_phase(parent.id, "uploading", current_title=item.title, performer=item.performer)
             await self.cards.request_render(parent.id)
-            try:
-                await self._delivery.send_document(
-                    parent.chat_id, Path(file_path), filename, caption
+
+            def on_upload_progress(sent_bytes: int, total_bytes: int) -> None:
+                sample = TransferProgress(
+                    progress_mb=sent_bytes / (1024 * 1024),
+                    total_mb=total_bytes / (1024 * 1024),
+                    stage="uploading",
                 )
-            except DeliveryError as exc:
-                logger.warning(
-                    "item %s delivery failed: %s", item.id, exc.detail
-                )
+                if self.cards.set_progress(
+                    parent.id, sample,
+                    current_title=item.title, performer=item.performer,
+                ):
+                    self._spawn(
+                        self.cards.request_render(parent.id, priority=PRIORITY_PERCENT)
+                    )
+
+            delivery_error: DeliveryError | None = None
+            for attempt in range(1, MAX_DELIVERY_ATTEMPTS + 1):
+                try:
+                    await self._delivery.send_document(
+                        parent.chat_id, Path(file_path), filename, caption,
+                        on_progress=on_upload_progress,
+                    )
+                    delivery_error = None
+                    break
+                except DeliveryError as exc:
+                    delivery_error = exc
+                    if not exc.retryable or attempt >= MAX_DELIVERY_ATTEMPTS:
+                        break
+                    # 429/transient: honor retry_after (cap 120s per wait),
+                    # then try again.  Never terminal-fail for a flood.
+                    wait = (
+                        min(float(exc.retry_after or 5.0), 120.0)
+                        if exc.kind == "flood" or exc.retry_after
+                        else _DELIVERY_BACKOFF_S[min(attempt - 1, len(_DELIVERY_BACKOFF_S) - 1)]
+                    )
+                    logger.warning(
+                        "item %s delivery %s (attempt %d/%d), waiting %.0fs",
+                        item.id, exc.kind, attempt, MAX_DELIVERY_ATTEMPTS, wait,
+                    )
+                    self.cards.reset_progress(parent.id, "uploading", restarted=False)
+                    self.cards.phases[parent.id].update(
+                        current_title=item.title, performer=item.performer,
+                        detail="تلگرام شلوغه؛ یه کم دیگه دوباره می‌فرستمش.",
+                    )
+                    await self.cards.request_render(parent.id)
+                    await self._sleep(wait)
+            if delivery_error is not None:
+                exc = delivery_error
+                if exc.retryable:
+                    # Bounded attempts exhausted under flood/transient errors:
+                    # requeue with a cooldown instead of terminal-failing.
+                    # The file is swept; the item downloads again later.
+                    cooldown = min(float(exc.retry_after or 60.0), 120.0)
+                    logger.warning(
+                        "item %s delivery exhausted (%s); requeueing, cooldown %.0fs",
+                        item.id, exc.kind, cooldown,
+                    )
+                    await self._repo.requeue_item(item.id)
+                    self._delivery_cooldown_until[parent.id] = (
+                        asyncio.get_running_loop().time() + cooldown
+                    )
+
+                    async def wake_after_cooldown(delay: float = cooldown) -> None:
+                        await self._sleep(delay)
+                        self.wake()
+
+                    self._spawn(wake_after_cooldown())
+                    self.cards.set_phase(
+                        parent.id, "queued", current_title=item.title,
+                        performer=item.performer,
+                        detail="تلگرام شلوغه؛ یه کم دیگه دوباره تلاش می‌کنم.",
+                    )
+                    await self.cards.request_render(parent.id)
+                    return
+                logger.warning("item %s delivery failed: %s", item.id, exc.detail)
                 await self._repo.finish_item(
                     item.id,
                     JobStatus.FAILED,
@@ -431,7 +552,7 @@ class Worker:
             logger.info("swept %d leftover temp file(s)", removed)
 
     async def _after_item(self, parent: ParentJob, category: str | None = None) -> None:
-        """Render card; on terminal, send the summary message when owed."""
+        """Render the card; on terminal, exactly-once summary via notifier."""
         try:
             status = await self._repo.refresh_parent_status(parent.id)
         except Exception:
@@ -440,38 +561,7 @@ class Worker:
         if status is None or status not in JobStatus.terminal():
             await self.cards.request_render(parent.id)
             return
-        counts = await self._repo.item_counts(parent.id)
-        await self.cards.request_render(parent.id, terminal=True)
-        # Terminal message matrix (edits are silent): single-track success
-        # needs none (the file notifies); failures/interrupted and every
-        # multi-item finish get a fresh message.
-        if counts.total <= 1 and status in (JobStatus.COMPLETED, JobStatus.CANCELLED):
-            return
-        fresh = await self._repo.get_parent(parent.id) or parent
-        if counts.total > 1:
-            text = ui.aggregate_done_text(
-                QueueRow(parent=fresh, counts=counts),
-                await self._repo.failed_item_titles(parent.id),
-            )
-        else:
-            text = ui.card_text(status.value if status != JobStatus.COMPLETED else "done",
-                                title=fresh.title, kind=fresh.request_type,
-                                category=category or fresh.error_category)
-        retryable = status in (JobStatus.FAILED, JobStatus.INTERRUPTED) and category not in (
-            "unsupported_link", "file_too_large")
-        markup = ui.retry_keyboard(parent.id) if retryable else None
-        try:
-            await self._delivery.send_text(parent.chat_id, text, reply_markup=markup)
-        except Exception:
-            logger.warning("terminal message undeliverable for %s", parent.id, exc_info=True)
-
-    async def _terminal_message(self, parent: ParentJob, category: str) -> None:
-        text = ui.card_text("failed", title=parent.title, kind=parent.request_type, category=category)
-        markup = None if category in ("unsupported_link", "file_too_large") else ui.retry_keyboard(parent.id)
-        try:
-            await self._delivery.send_text(parent.chat_id, text, reply_markup=markup)
-        except Exception:
-            logger.warning("terminal message undeliverable for %s", parent.id, exc_info=True)
+        await self.notifier.notify_parent(parent.id, category=category)
 
     async def _after_item_safe(self, parent: ParentJob, category: str | None = None) -> None:
         try:
@@ -487,12 +577,3 @@ class Worker:
                 target.unlink(missing_ok=True)
         except OSError:
             logger.warning("could not remove temp file %s", path, exc_info=True)
-
-    async def _notify(self, chat_id: int, text: str) -> None:
-        """Send a status message; a Telegram refusal never breaks the worker."""
-        try:
-            await self._delivery.send_text(chat_id, text)
-        except DeliveryError as exc:
-            logger.warning("status message undeliverable to chat %s: %s", chat_id, exc.detail)
-        except Exception:
-            logger.exception("unexpected error sending status to chat %s", chat_id)

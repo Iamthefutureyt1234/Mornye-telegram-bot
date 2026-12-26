@@ -45,6 +45,7 @@ def _row_to_parent(row: aiosqlite.Row) -> ParentJob:
         error_category=row["error_category"],
         error_message=row["error_message"],
         status_message_id=row["status_message_id"] if "status_message_id" in row.keys() else None,
+        terminal_notified=bool(row["terminal_notified"]) if "terminal_notified" in row.keys() else False,
     )
 
 
@@ -143,8 +144,9 @@ class Repository:
         async with self._tx():
             await self._conn.execute(
                 "INSERT INTO parent_jobs (id, telegram_user_id, chat_id, url,"
-                " request_type, title, status, cancel_requested, created_at, updated_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
+                " request_type, title, status, cancel_requested, created_at, updated_at,"
+                " terminal_notified)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 0)",
                 (
                     job.id,
                     job.user_id,
@@ -199,14 +201,20 @@ class Repository:
         )
         return int(row["n"]) if row else 0
 
-    async def fail_parent(self, parent_id: str, category: str, message: str) -> None:
+    async def fail_parent(self, parent_id: str, category: str, message: str) -> bool:
+        """Fail a still-active parent at expansion; False if already terminal
+        (e.g. cancelled while resolving - never overwrite that)."""
         async with self._tx():
-            await self._conn.execute(
+            cursor = await self._conn.execute(
                 "UPDATE parent_jobs SET status = 'failed', error_category = ?,"
-                " error_message = ?, updated_at = ? WHERE id = ?",
+                " error_message = ?, updated_at = ? WHERE id = ?"
+                " AND status IN ('queued', 'running')",
                 (category, (message or "")[:200], now_ts(), parent_id),
             )
-        logger.warning("parent %s failed at expansion (%s): %s", parent_id, category, message)
+            failed = bool(cursor.rowcount)
+        if failed:
+            logger.warning("parent %s failed at expansion (%s): %s", parent_id, category, message)
+        return failed
 
     async def set_parent_expansion(
         self,
@@ -289,12 +297,25 @@ class Repository:
         )
         return _row_to_parent(row) if row else None
 
-    async def next_queued_item(self) -> tuple[ItemJob, ParentJob] | None:
-        """Oldest queued item job together with its parent."""
+    async def next_queued_item(
+        self, exclude_parent_ids: tuple[str, ...] = ()
+    ) -> tuple[ItemJob, ParentJob] | None:
+        """Oldest queued item job together with its parent.
+
+        ``exclude_parent_ids`` skips parents in a delivery-flood cooldown so
+        one throttled chat never blocks everybody else's work.
+        """
+        exclusion = ""
+        params: tuple = ()
+        if exclude_parent_ids:
+            marks = ",".join("?" for _ in exclude_parent_ids)
+            exclusion = f" AND i.parent_id NOT IN ({marks})"
+            params = tuple(exclude_parent_ids)
         row = await self._fetchone(
             "SELECT i.* FROM item_jobs i JOIN parent_jobs p ON p.id = i.parent_id"
-            " WHERE i.status = 'queued'"
-            " ORDER BY p.created_at ASC, i.item_index ASC LIMIT 1"
+            f" WHERE i.status = 'queued'{exclusion}"
+            " ORDER BY p.created_at ASC, i.item_index ASC LIMIT 1",
+            params,
         )
         if not row:
             return None
@@ -541,11 +562,12 @@ class Repository:
         counts = await self.item_counts(parent_id)
         async with self._tx():
             if counts.total == 0:
-                if parent.error_category in ("unsupported_link", "file_too_large"):
+                if parent.error_category in ("unsupported_link", "file_too_large", "too_many_tracks"):
                     return "not_retryable"
                 cur = await self._conn.execute(
                     "UPDATE parent_jobs SET status='queued', cancel_requested=0,"
-                    " error_category=NULL, error_message=NULL, updated_at=?"
+                    " error_category=NULL, error_message=NULL, terminal_notified=0,"
+                    " updated_at=?"
                     " WHERE id=? AND status IN ('failed','interrupted')",
                     (now_ts(), parent_id),
                 )
@@ -555,14 +577,16 @@ class Repository:
                 " error_category=NULL, error_message=NULL, output_filename=NULL,"
                 " output_size=NULL, output_format=NULL, updated_at=?"
                 " WHERE parent_id=? AND status IN ('failed','interrupted')"
-                " AND COALESCE(error_category,'') NOT IN ('unsupported_link','file_too_large')",
+                " AND COALESCE(error_category,'') NOT IN"
+                " ('unsupported_link','file_too_large','too_many_tracks')",
                 (now_ts(), parent_id),
             )
             if not cur.rowcount:
                 return "not_retryable"
             await self._conn.execute(
                 "UPDATE parent_jobs SET status='queued', cancel_requested=0,"
-                " error_category=NULL, error_message=NULL, updated_at=? WHERE id=?",
+                " error_category=NULL, error_message=NULL, terminal_notified=0,"
+                " updated_at=? WHERE id=?",
                 (now_ts(), parent_id),
             )
         return "retried"
@@ -579,7 +603,72 @@ class Repository:
             " ORDER BY item_index",
             (parent_id,),
         )
-        return [r["title"] or "بدون عنوان" for r in rows]
+        return [r["title"] or "" for r in rows]
+
+    # ------------------------------------------------------------------
+    # exactly-once terminal notification + delivery requeue
+    # ------------------------------------------------------------------
+
+    async def claim_terminal_notification(self, parent_id: str) -> bool:
+        """Atomically claim the one terminal notification for a parent.
+
+        True only for the first caller, across restarts (persisted flag).
+        Claim-before-send gives at-most-once delivery: a crash between claim
+        and send loses the summary but can never duplicate it.
+        """
+        async with self._tx():
+            cursor = await self._conn.execute(
+                "UPDATE parent_jobs SET terminal_notified = 1, updated_at = ?"
+                " WHERE id = ? AND terminal_notified = 0",
+                (now_ts(), parent_id),
+            )
+            return bool(cursor.rowcount)
+
+    async def release_terminal_notification(self, parent_id: str) -> None:
+        """Undo a claim after a *definite* non-delivery (Telegram 429 after
+        bounded retries): the summary provably never arrived, so a later
+        trigger/startup may send the still-owed one."""
+        async with self._tx():
+            await self._conn.execute(
+                "UPDATE parent_jobs SET terminal_notified = 0, updated_at = ?"
+                " WHERE id = ?",
+                (now_ts(), parent_id),
+            )
+
+    async def unnotified_terminal_parents(self) -> list[ParentJob]:
+        """Terminal parents whose one summary is still owed (crash window)."""
+        rows = await self._fetchall(
+            "SELECT * FROM parent_jobs WHERE terminal_notified = 0"
+            " AND status IN ('completed','failed','cancelled','interrupted')"
+            " ORDER BY created_at"
+        )
+        return [_row_to_parent(r) for r in rows]
+
+    async def requeue_item(self, item_id: str) -> bool:
+        """Running -> queued again (delivery flood/transient exhaustion).
+
+        The item is never terminal-failed for a Telegram 429; it simply
+        waits for its cooldown and is downloaded/sent again.
+        """
+        async with self._tx():
+            cursor = await self._conn.execute(
+                "UPDATE item_jobs SET status = 'queued', cancel_requested = 0,"
+                " error_category = NULL, error_message = NULL, updated_at = ?"
+                " WHERE id = ? AND status = 'running'",
+                (now_ts(), item_id),
+            )
+            if not cursor.rowcount:
+                return False
+            row = await self._fetchone(
+                "SELECT parent_id FROM item_jobs WHERE id = ?", (item_id,)
+            )
+            if row is not None:
+                await self._conn.execute(
+                    "UPDATE parent_jobs SET status = 'queued', updated_at = ?"
+                    " WHERE id = ? AND status = 'running'",
+                    (now_ts(), row["parent_id"]),
+                )
+            return True
 
     # ------------------------------------------------------------------
     # user preferences

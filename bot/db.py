@@ -69,6 +69,10 @@ MIGRATIONS: dict[int, str] = {
     );
     """,
     2: "ALTER TABLE parent_jobs ADD COLUMN status_message_id INTEGER",
+    # Exactly-once terminal notification claim.  Existing rows default to 1
+    # (assumed already notified) so an upgrade never re-notifies history;
+    # newly created parents are inserted with 0 explicitly.
+    3: "ALTER TABLE parent_jobs ADD COLUMN terminal_notified INTEGER NOT NULL DEFAULT 1",
 }
 
 

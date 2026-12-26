@@ -10,7 +10,7 @@ import logging
 from dataclasses import dataclass
 
 from bot.config import AppConfig
-from bot.models import QueueRow
+from bot.models import ParentJob, QueueRow
 from bot.mornye import LinkCheck, MornyeAdapter
 from bot.repo import Repository
 from bot.ui import extract_urls
@@ -35,6 +35,7 @@ class CancelOutcome:
     cancelled_queued: int = 0
     flagged_running: int = 0
     detail: str = ""
+    title: str = ""
 
 
 class JobService:
@@ -162,6 +163,7 @@ class JobService:
                 job_id=job_id,
                 cancelled_queued=result.cancelled_queued,
                 flagged_running=result.flagged_running,
+                title=parent.title,
             )
 
         item = await self._repo.get_item(job_id)
@@ -175,7 +177,7 @@ class JobService:
             if outcome == "cancel_requested" and self._worker is not None:
                 self._worker.request_cancel_running(item_id=job_id)
             await self._repo.refresh_parent_status(item.parent_id)
-            return CancelOutcome(status=outcome, job_id=job_id)
+            return CancelOutcome(status=outcome, job_id=job_id, title=item.title)
 
         return CancelOutcome(status="not_found", job_id=job_id)
 
@@ -183,6 +185,10 @@ class JobService:
     # ------------------------------------------------------------------
     # status card + retry
     # ------------------------------------------------------------------
+
+    async def parent_info(self, parent_id: str) -> ParentJob | None:
+        """Parent row for callback owner/chat verification (handler-side)."""
+        return await self._repo.get_parent(parent_id)
 
     async def attach_card(self, job_id: str, message_id: int) -> None:
         await self._repo.set_parent_card(job_id, message_id)

@@ -31,6 +31,8 @@ SHIELD_URL = "https://open.spotify.com/track/shield1"
 TIDAL_URL = "https://tidal.com/browse/track/55"
 UNSUPPORTED_URL = "https://random.example.com/nothing"
 AMAZON_URL = "https://music.amazon.com/albums/b09flhc2zv"
+BIG_ALBUM_URL = "https://open.spotify.com/album/big51"
+UNKNOWN_URL = "https://open.spotify.com/track/unknownmeta"
 
 _DOWNLOAD_ERROR = DownloadError("The provider could not deliver this track.")
 
@@ -49,6 +51,7 @@ class FakeMornye:
         self.hang_release = asyncio.Event()
         self.hang_started = asyncio.Event()
         self.file_size_override: dict[str, int] = {}
+        self.progress_samples: list = []  # TransferProgress samples to emit
         self._resolutions: dict[str, Resolution] = {
             TRACK_URL: Resolution(
                 kind="track",
@@ -104,6 +107,19 @@ class FakeMornye:
                 title="Hanging Track",
                 items=(_track(HANG_URL, "Hanging Track", "Slow Artist", 999.0),),
             ),
+            BIG_ALBUM_URL: Resolution(
+                kind="album",
+                title="Huge Album",
+                items=tuple(
+                    _track(f"{BIG_ALBUM_URL}/#{index}", f"Big Track {index}", "Big Artist", 60.0)
+                    for index in range(1, 52)
+                ),
+            ),
+            UNKNOWN_URL: Resolution(
+                kind="track",
+                title="Unknown",
+                items=(_track(UNKNOWN_URL, "Unknown", "Unknown Artist", 0.0),),
+            ),
             SHIELD_URL: Resolution(
                 kind="track",
                 title="Unstoppable Track",
@@ -147,6 +163,11 @@ class FakeMornye:
 
     async def download(self, request: ItemDownloadRequest) -> DownloadOutcome:
         self.calls.append(("download", request.ref))
+        if request.on_progress is not None:
+            for sample in self.progress_samples:
+                request.on_progress(sample)
+            if self.progress_samples:
+                await asyncio.sleep(0.05)  # let percent card renders run
         if request.ref in self._fail_refs:
             raise _DOWNLOAD_ERROR
 

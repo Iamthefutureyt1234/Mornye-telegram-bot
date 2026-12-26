@@ -24,6 +24,13 @@ runtime-probed before this module was written):
 - ``MORNYE_DATA_DIR`` / ``MORNYE_CACHE_DIR`` env vars for the library state
   directory;
 - ``mornye.core.errors.MornyeError`` with ``ErrorKind`` for error mapping;
+- ``mornye.core.progress.DownloadBroadcaster`` (internal, guarded import):
+  subscribe an ``asyncio.Queue`` and receive stats dicts whose ``downloads``
+  items carry ``progress`` / ``total_size`` in MiB, ``speed`` in MiB/s and
+  ``eta_seconds``.  The stats do not distinguish an estimated total from an
+  exact one, so the bot shows a plain percent capped at 99 while a transfer
+  is in flight.  If the import or subscription fails, percent silently
+  degrades to stage-only cards;
 - canonical quality tiers: HI_RES_LOSSLESS, HI_RES, LOSSLESS, HIGH, LOW,
   DOLBY_ATMOS (``mornye.core.quality`` - passed as the client-level
   ``quality`` constructor argument);
@@ -57,6 +64,7 @@ Notes discovered during verification that shape this adapter:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -68,7 +76,7 @@ from pathlib import Path
 from typing import Protocol
 from urllib.parse import urlparse
 
-from bot.models import DownloadOutcome, ErrorCategory, Resolution, ResolvedItem
+from bot.models import DownloadOutcome, ErrorCategory, Resolution, ResolvedItem, TransferProgress
 
 logger = logging.getLogger(__name__)
 
@@ -145,12 +153,17 @@ class LinkCheck:
 
 @dataclass(frozen=True)
 class ItemDownloadRequest:
-    """Everything the adapter needs to download one resolved item."""
+    """Everything the adapter needs to download one resolved item.
+
+    ``on_progress`` (optional) receives real transfer samples while the
+    download runs; it must be cheap and non-blocking.
+    """
 
     ref: str
     title: str = ""
     performer: str = ""
     quality: str = "LOSSLESS"
+    on_progress: Callable[[TransferProgress], None] | None = None
 
 
 class MornyeAdapter(Protocol):
@@ -187,6 +200,12 @@ def _host_has_label(url: str, label: str) -> bool:
     return label in host.split(".")
 
 
+def _clean_meta(value: object) -> str:
+    """Provider metadata, with "Unknown" placeholders turned into empty."""
+    text = str(value or "").strip()
+    return "" if text.lower() in ("unknown", "unknown artist", "unknown title") else text
+
+
 class RealMornyeAdapter:
     """Adapter over the installed ``mornye`` package (verified surface only)."""
 
@@ -200,6 +219,7 @@ class RealMornyeAdapter:
         local_extensions: tuple[Path, ...] = (),
         timeout_s: int | None = None,
         manager_factory: Callable[[], object] | None = None,
+        broadcaster_factory: Callable[[], object] | None = None,
     ) -> None:
         self._output_dir = Path(output_dir)
         self._services = tuple(services)
@@ -211,6 +231,7 @@ class RealMornyeAdapter:
         self._mornye = None
         self._manager = None
         self._manager_factory = manager_factory or self._default_manager_factory
+        self._broadcaster_factory = broadcaster_factory
 
         # Mornye state must live under our configured directory.  These env
         # vars are read by mornye.core.paths at call time, but parts of the
@@ -471,8 +492,8 @@ class RealMornyeAdapter:
             items.append(
                 ResolvedItem(
                     ref=ref,
-                    title=str(getattr(track, "title", "") or "Unknown"),
-                    performer=str(getattr(track, "artists", "") or "Unknown"),
+                    title=_clean_meta(getattr(track, "title", "")),
+                    performer=_clean_meta(getattr(track, "artists", "")),
                     duration_s=float(getattr(track, "duration_seconds", 0.0) or 0.0),
                 )
             )
@@ -491,6 +512,7 @@ class RealMornyeAdapter:
         meta = self._metadata.get(source)
         if meta is not None:
             prefetched = {source: meta}
+        progress_feed = await self._subscribe_progress(request.on_progress)
         try:
             config = client.application_config()
             report = await client.download_request(
@@ -501,6 +523,8 @@ class RealMornyeAdapter:
         except Exception as exc:
             self._metadata.pop(source, None)
             raise self._translate(exc, context="download") from exc
+        finally:
+            await self._unsubscribe_progress(progress_feed)
 
         if report.succeeded:
             result = report.succeeded[0]
@@ -522,6 +546,94 @@ class RealMornyeAdapter:
                 self._safe_reason(reason), detail=f"provider={failure.provider}"
             )
         raise DownloadError("Mornye reported no result for this item.")
+
+    # ------------------------------------------------------------------
+    # real download percent via Mornye's internal broadcaster (guarded)
+    # ------------------------------------------------------------------
+
+    async def _subscribe_progress(self, on_progress):
+        """Subscribe to DownloadBroadcaster stats; None when unavailable.
+
+        Any failure (import, construction, subscribe) degrades silently to
+        stage-only cards - percent is an enhancement, never a dependency.
+        """
+        if on_progress is None:
+            return None
+        try:
+            if self._broadcaster_factory is not None:
+                broadcaster = self._broadcaster_factory()
+            else:
+                from mornye.core.progress import DownloadBroadcaster
+
+                broadcaster = DownloadBroadcaster()
+            queue: asyncio.Queue = asyncio.Queue()
+            await broadcaster.subscribe(queue)
+        except Exception:
+            logger.debug("download progress broadcaster unavailable", exc_info=True)
+            return None
+
+        async def listen() -> None:
+            while True:
+                stats = await queue.get()
+                sample = self._sample_from_stats(stats)
+                if sample is None:
+                    continue
+                try:
+                    on_progress(sample)
+                except Exception:
+                    logger.debug("progress callback failed", exc_info=True)
+
+        task = asyncio.create_task(listen())
+        return broadcaster, queue, task
+
+    @staticmethod
+    async def _unsubscribe_progress(feed) -> None:
+        if feed is None:
+            return
+        broadcaster, queue, task = feed
+        task.cancel()
+        try:
+            await task
+        except (asyncio.CancelledError, Exception):
+            pass
+        try:
+            await broadcaster.unsubscribe(queue)
+        except Exception:
+            logger.debug("progress unsubscribe failed", exc_info=True)
+
+    @staticmethod
+    def _sample_from_stats(stats: object) -> TransferProgress | None:
+        """Translate one broadcaster stats dict to a transfer sample.
+
+        Single-concurrency downloads mean the (first) ``downloading`` item
+        is ours.  ``progress``/``total_size`` are MiB; a total of 0 means
+        unknown size (megabytes only, no percent).  Estimated vs exact
+        totals are indistinguishable in these stats.
+        """
+        if not isinstance(stats, dict):
+            return None
+        items = stats.get("downloads") or stats.get("queue") or []
+        if not isinstance(items, list):
+            return None
+        for item in items:
+            if not isinstance(item, dict) or item.get("status") != "downloading":
+                continue
+            try:
+                progress = float(item.get("progress") or 0.0)
+                total = float(item.get("total_size") or 0.0)
+                speed = float(item.get("speed") or 0.0) or None
+                eta_raw = item.get("eta_seconds")
+                eta = float(eta_raw) if eta_raw is not None else None
+            except (TypeError, ValueError):
+                return None
+            return TransferProgress(
+                progress_mb=progress,
+                total_mb=total,
+                speed_mbps=speed,
+                eta_s=eta,
+                stage="downloading",
+            )
+        return None
 
     def _outcome_from_result(self, result) -> DownloadOutcome:
         path = str(getattr(result, "file_path", "") or "")

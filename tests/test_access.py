@@ -37,7 +37,7 @@ async def test_unauthorized_callback_is_denied(app) -> None:
     answers = [
         m for m in app.session.requests if isinstance(m, AnswerCallbackQuery)
     ]
-    assert answers and answers[0].text == "دسترسی نداری."
+    assert answers and answers[0].text == DENIAL_TEXT
     assert await app.repo.get_pref(OUTSIDER, "quality") is None
 
 

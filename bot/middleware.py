@@ -52,14 +52,14 @@ class AccessMiddleware(BaseMiddleware):
             message = callback.message
 
         chat: Chat | None = message.chat if message is not None else None
-        if chat is not None and chat.type == "private":
-            try:
-                if callback is not None:
-                    await callback.answer("دسترسی نداری.", show_alert=False)
-                elif message is not None:
-                    await message.answer(DENIAL_TEXT)
-            except Exception:
-                logger.debug("could not deliver denial message", exc_info=True)
+        try:
+            if callback is not None:
+                # A toast is visible only to the tapper: safe in groups too.
+                await callback.answer(DENIAL_TEXT, show_alert=False)
+            elif chat is not None and chat.type == "private" and message is not None:
+                await message.answer(DENIAL_TEXT)
+        except Exception:
+            logger.debug("could not deliver denial message", exc_info=True)
         logger.info(
             "update rejected: unauthorized user %s",
             getattr(user, "id", "<no user>"),

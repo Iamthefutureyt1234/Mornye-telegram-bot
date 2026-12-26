@@ -15,6 +15,7 @@ from aiogram import Bot
 from aiogram.client.session.base import BaseSession
 from aiogram.methods import (
     EditMessageText,
+    GetChat,
     GetMe,
     SendDocument,
     SendMessage,
@@ -87,6 +88,14 @@ class RecordingSession(BaseSession):
             from aiogram.exceptions import TelegramBadRequest
 
             raise TelegramBadRequest(method=method, message=self.fail_send_document_message)
+        if isinstance(method, SendDocument):
+            # Consume the upload stream like aiohttp would, so counting
+            # input files report real upload progress in tests.
+            document = method.document
+            read = getattr(document, "read", None)
+            if read is not None:
+                async for _chunk in read(bot):
+                    pass
         return _canned_result(bot, method)
 
 
@@ -108,6 +117,12 @@ def _canned_result(bot, method):
                 file_size=getattr(method.document, "chunk_size", None),
             ).model_dump()
         return Message.model_validate(payload)
+    if isinstance(method, GetChat):
+        from aiogram.types import Chat
+
+        return Chat.model_validate(
+            {"id": BOT_ID, "type": "private", "username": "mornye_test_bot"}
+        )
     if isinstance(method, GetMe):
         return User.model_validate(
             {
@@ -164,26 +179,76 @@ def make_callback_update(
     data: str,
     *,
     chat_id: int | None = None,
+    chat_type: str = "private",
     message_text: str = "settings",
+    button_datas: list[str] | None = None,
+    message_id: int | None = None,
 ) -> Update:
     chat_id = user_id if chat_id is None else chat_id
+    chat = {"id": chat_id, "type": chat_type}
+    if chat_type != "private":
+        chat["title"] = "Test Group"
+    message: dict = {
+        "message_id": message_id or (4100 + _next_update_id() % 1000),
+        "date": int(time.time()),
+        "chat": chat,
+        "text": message_text,
+    }
+    if button_datas is not None:
+        message["reply_markup"] = {
+            "inline_keyboard": [
+                [{"text": "دکمه", "callback_data": d}] for d in button_datas
+            ]
+        }
     return Update.model_validate(
         {
             "update_id": _next_update_id(),
             "callback_query": {
                 "id": f"cbq-{_next_update_id()}",
                 "from": _user(user_id),
-                "message": {
-                    "message_id": 4100 + _next_update_id() % 1000,
-                    "date": int(time.time()),
-                    "chat": {"id": chat_id, "type": "private"},
-                    "text": message_text,
-                },
+                "message": message,
                 "data": data,
                 "chat_instance": "test-instance",
             },
         }
     )
+
+
+def make_non_text_update(
+    user_id: int,
+    *,
+    chat_id: int | None = None,
+    chat_type: str = "private",
+    reply_to_bot: bool = False,
+) -> Update:
+    chat_id = user_id if chat_id is None else chat_id
+    chat = {"id": chat_id, "type": chat_type}
+    if chat_type != "private":
+        chat["title"] = "Test Group"
+    message: dict = {
+        "message_id": 4000 + _next_update_id() % 1000,
+        "date": int(time.time()),
+        "chat": chat,
+        "from": _user(user_id),
+        "sticker": {
+            "file_id": "STICKER",
+            "file_unique_id": "STICKER_U",
+            "type": "regular",
+            "width": 100,
+            "height": 100,
+            "is_animated": False,
+            "is_video": False,
+        },
+    }
+    if reply_to_bot:
+        message["reply_to_message"] = {
+            "message_id": 3001,
+            "date": int(time.time()),
+            "chat": chat,
+            "from": {"id": BOT_ID, "is_bot": True, "first_name": "TestBot"},
+            "text": "previous bot message",
+        }
+    return Update.model_validate({"update_id": _next_update_id(), "message": message})
 
 
 class FakeDelivery:
@@ -226,8 +291,16 @@ class FakeDelivery:
         self.events.append(("edit", chat_id, message_id, text))
 
     async def send_document(
-        self, chat_id: int, path: Path, filename: str, caption: str
+        self, chat_id: int, path: Path, filename: str, caption: str, *, on_progress=None
     ) -> int:
+        if on_progress is not None:
+            try:
+                size = Path(path).stat().st_size
+            except OSError:
+                size = 0
+            if size:
+                on_progress(size // 2, size)
+                on_progress(size, size)
         if self.fail_documents:
             from bot.delivery import DeliveryError
             raise DeliveryError(
@@ -260,7 +333,7 @@ async def app(tmp_path, request):
     cards = CardEditor(repo, delivery)
     worker = Worker(repo, fake, delivery, cfg, cards=cards)
     service.bind_worker(worker)
-    dp = build_dispatcher(cfg, service, cards=cards)
+    dp = build_dispatcher(cfg, service, cards=cards, notifier=worker.notifier)
     session = RecordingSession()
     bot = Bot(token=cfg.telegram_bot_token, session=session)
     try:
@@ -310,7 +383,7 @@ async def live_app(tmp_path, request):
     cards = CardEditor(repo, delivery)
     worker = Worker(repo, fake, delivery, cfg, cards=cards)
     service.bind_worker(worker)
-    dp = build_dispatcher(cfg, service, cards=cards)
+    dp = build_dispatcher(cfg, service, cards=cards, notifier=worker.notifier)
     try:
         yield SimpleNamespace(
             cfg=cfg,

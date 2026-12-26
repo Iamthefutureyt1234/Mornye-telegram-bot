@@ -64,6 +64,7 @@ class ErrorCategory(str, Enum):
     INTERRUPTED = "interrupted"
     PERSISTENCE_ERROR = "persistence_error"
     INTERNAL_ERROR = "internal_error"
+    TOO_MANY_TRACKS = "too_many_tracks"
 
 
 def new_id() -> str:
@@ -90,6 +91,8 @@ class ParentJob:
     error_category: str | None = None
     error_message: str | None = None
     status_message_id: int | None = None
+    #: Exactly-once terminal notification claim (persisted; see bot.notify).
+    terminal_notified: bool = False
 
 
 @dataclass(frozen=True)
@@ -126,17 +129,6 @@ class ItemCounts:
     def finished(self) -> int:
         return self.completed + self.failed + self.cancelled + self.interrupted
 
-    def as_line(self) -> str:
-        fa = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
-        def n(v): return str(v).translate(fa)
-        parts = []
-        if self.completed: parts.append(f"{n(self.completed)} تموم")
-        if self.failed: parts.append(f"{n(self.failed)} ناموفق")
-        if self.cancelled: parts.append(f"{n(self.cancelled)} لغوشده")
-        if self.interrupted: parts.append(f"{n(self.interrupted)} ناتموم")
-        pending = self.queued + self.running
-        if pending: parts.append(f"{n(pending)} مونده")
-        return "، ".join(parts) or "—"
 
 
 @dataclass(frozen=True)
@@ -176,3 +168,19 @@ class DownloadOutcome:
     skipped: bool = False
     error_category: ErrorCategory = ErrorCategory.DOWNLOAD_ERROR
     error_message: str = ""
+
+
+@dataclass(frozen=True)
+class TransferProgress:
+    """One real transfer-progress sample (download or upload).
+
+    Sizes are MiB as reported by the source (Mornye's broadcaster stats use
+    MiB; upload counting converts bytes).  ``total_mb == 0`` means the total
+    is unknown: show megabytes only, never an invented percentage.
+    """
+
+    progress_mb: float
+    total_mb: float = 0.0
+    speed_mbps: float | None = None
+    eta_s: float | None = None
+    stage: str = "downloading"  # downloading | uploading

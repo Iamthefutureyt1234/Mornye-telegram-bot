@@ -7,7 +7,7 @@ from aiogram.methods import SendDocument
 from aiogram.types import FSInputFile
 
 from bot.models import ErrorCategory, JobStatus
-from tests.conftest import OWNER, run_worker_until_done, send_message, sent_texts
+from tests.conftest import OWNER, edited_texts, run_worker_until_done, send_message, sent_texts
 from tests.fakes import TRACK_URL
 
 
@@ -49,8 +49,9 @@ async def test_telegram_rejecting_upload_fails_item_honestly(live_app) -> None:
     items = await live_app.repo.parent_items(job_id)
     assert items[0].status == JobStatus.FAILED
     assert items[0].error_category == ErrorCategory.TELEGRAM_DELIVERY_ERROR.value
-    texts = " ".join(sent_texts(live_app))
-    assert "قبول نکرد" in texts
+    # Reason lives on the card (edit); the one fresh summary is distinct.
+    assert "قبول نکرد" in " ".join(edited_texts(live_app))
+    assert "نشد رسید" in " ".join(sent_texts(live_app))
     # Exactly one upload attempt - no retry loop.
     documents = [
         m for m in live_app.session.requests if isinstance(m, SendDocument)

@@ -44,17 +44,21 @@ async def test_settings_shows_supported_quality_buttons(app) -> None:
         for row in (method.reply_markup.inline_keyboard if method.reply_markup else [])
         for button in row
     ]
-    qualities = {b.callback_data for b in buttons}
-    assert "pref:quality:HIGH" in qualities
-    assert "pref:quality:LOSSLESS" in qualities
+    qualities = {b.callback_data for b in buttons if b.callback_data.startswith("pref:")}
+    # Bound to (owner, chat) so a shared group message cannot leak/hijack.
+    assert f"pref:quality:HIGH:{OWNER}:{OWNER}" in qualities
+    assert f"pref:quality:LOSSLESS:{OWNER}:{OWNER}" in qualities
     assert len(qualities) == 6  # only verified Mornye tiers are offered
+    labels = [b.text for b in buttons if b.callback_data.startswith("pref:")]
+    assert "✓ لاس‌لس" in labels  # Persian labels, current marked
+    assert not any("LOSSLESS" in label or "HIGH" in label for label in labels)
 
 
 async def test_quality_callback_persists_preference(app) -> None:
     await send_callback(app, OWNER, "pref:quality:HIGH")
     assert await app.repo.get_pref(OWNER, "quality") == "HIGH"
     edits = [m for m in app.session.requests if isinstance(m, EditMessageText)]
-    assert edits and "HIGH" in (edits[-1].text or "")
+    assert edits and "بالا" in (edits[-1].text or "") and "HIGH" not in (edits[-1].text or "")
 
 
 async def test_unverified_quality_value_is_rejected(app) -> None:
@@ -78,7 +82,7 @@ async def test_queue_empty_then_shows_job_with_cancel_button(app) -> None:
     await send_message(app, OWNER, "/queue")
     method = [m for m in app.session.requests if isinstance(m, SendMessage)][-1]
     parents = await app.repo.user_parents(OWNER, statuses=("queued", "running"))
-    assert parents and parents[0].id in (method.text or "")
+    assert parents and parents[0].id not in (method.text or "")  # no hex ids shown
     buttons = [
         b
         for row in (method.reply_markup.inline_keyboard if method.reply_markup else [])
@@ -93,12 +97,12 @@ async def test_history_shows_completed_job(app) -> None:
     await send_message(app, OWNER, "/history")
     text = sent_texts(app)[-1]
     assert "تموم‌شده" in text
-    assert "۱ تموم" in text
+    assert "۱ تا رسیده" in text
 
 
 async def test_cancel_without_argument_shows_usage(app) -> None:
     await send_message(app, OWNER, "/cancel")
-    assert "این‌جوری بزن" in sent_texts(app)[-1]
+    assert "لغو کن" in sent_texts(app)[-1]
 
 
 async def test_cancel_unknown_id_is_not_found(app) -> None:

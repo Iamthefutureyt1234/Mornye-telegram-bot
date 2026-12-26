@@ -11,13 +11,16 @@ from tests.conftest import OWNER, USER2, run_worker_until_done, send_callback, s
 from tests.fakes import ALBUM_PARTIAL_FAIL_URL, NO_MATCH_URL, TRACK_URL
 
 
-def test_progress_bar_stages_honest_no_percent():
-    assert ui.progress_bar("queued") == "▱ ▱ ▱"
-    assert ui.progress_bar("resolving") == "◐ ▱ ▱"
-    assert ui.progress_bar("downloading") == "▰ ◐ ▱"
-    assert ui.progress_bar("uploading") == "▰ ▰ ◐"
-    assert ui.progress_bar("done") == "▰ ▰ ▰"
-    assert "%" not in ui.card_text("downloading", title="X")
+def test_progress_bar_stages_and_real_percent():
+    assert ui.progress_bar("queued") == "▱" * 10
+    assert ui.progress_bar("resolving") == "◐" + "▱" * 9
+    assert ui.progress_bar("downloading") == "▰◐" + "▱" * 8
+    assert ui.progress_bar("uploading") == "▰▰◐" + "▱" * 7
+    assert ui.progress_bar("done") == "▰" * 10
+    # No percent invented without a total; real percent drives the bar.
+    assert "٪" not in ui.card_text("downloading", title="X")
+    assert ui.progress_bar("downloading", percent=40) == "▰" * 4 + "▱" * 6
+    assert ui.progress_bar("downloading", percent=99) == "▰" * 9 + "▱"
 
 
 def test_progress_bar_album_real_counts():
@@ -59,13 +62,22 @@ async def test_single_track_card_lifecycle(app):
     assert not any("تا رسید" in t for t in app.delivery.texts_text)
 
 
-async def test_failed_job_gets_terminal_message_with_retry(app):
+async def test_failed_job_card_retry_and_one_distinct_summary(app):
     await send_message(app, OWNER, NO_MATCH_URL)
     await run_worker_until_done(app)
-    assert any("نشد بگیرمش" in t for t in app.delivery.texts_text)
-    markups = [m for m in app.delivery.markups if m]
-    datas = [b.callback_data for m in markups for row in m.inline_keyboard for b in row]
+    # Retry button on the card itself (an edit), not on a duplicate message.
+    card_edits = [(t, m) for _, _, t, m in app.delivery.edits if "نشد بگیرمش" in t]
+    assert card_edits
+    datas = [
+        b.callback_data
+        for _, markup in card_edits if markup
+        for row in markup.inline_keyboard for b in row
+    ]
     assert any(d.startswith("retry:") for d in datas)
+    # Exactly one fresh summary, distinct from the card text.
+    summaries = [t for t in app.delivery.texts_text if "نشد رسید" in t]
+    assert len(summaries) == 1
+    assert summaries[0] not in [t for t, _ in card_edits]
 
 
 async def test_retry_only_failed_items_and_ownership(app):

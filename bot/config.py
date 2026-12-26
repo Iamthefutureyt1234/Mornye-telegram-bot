@@ -28,6 +28,10 @@ _INT_KEYS_WITH_DEFAULTS = {
     "TELEGRAM_UPLOAD_LIMIT_MB": 50,
     "TELEGRAM_CONNECT_RETRIES": 5,
 }
+#: Hard cap on tracks per parent request (album/playlist).  A constant, not
+#: an env knob: one link must never flood the single worker or the chat.
+MAX_TRACKS_PER_PARENT = 50
+
 #: Extension archive suffixes the wizard / adapter accept from a local folder.
 EXTENSION_ARCHIVE_SUFFIXES = (".sflx", ".mornye-ext", ".zip")
 
@@ -56,6 +60,7 @@ class AppConfig:
     max_queued_items_global: int
     telegram_upload_limit_mb: int
     shutdown_grace_s: float
+    max_tracks_per_parent: int = MAX_TRACKS_PER_PARENT
 
     @property
     def owner_id(self) -> int:

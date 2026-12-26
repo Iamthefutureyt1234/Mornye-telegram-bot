@@ -71,12 +71,12 @@ async def _startup_failure(adapter, bot_instance, repo) -> None:
 
 
 COMMAND_DESCRIPTIONS = (
-    ("start", "شروع و معرفی ربات"),
+    ("start", "شروع و معرفی"),
     ("help", "راهنما و لینک‌های پشتیبانی‌شده"),
-    ("settings", "تنظیمات کیفیت صدا"),
     ("queue", "صف و کارهای در حال انجام"),
     ("history", "کارهای قبلی"),
-    ("cancel", "لغو کار: /cancel <آیدی>"),
+    ("settings", "کیفیت صدا"),
+    ("cancel", "لغو کار (دکمه‌ی روی کارت راحت‌تره)"),
 )
 
 
@@ -194,29 +194,16 @@ async def main() -> None:
 
     delivery = TelegramDelivery(bot_instance)
     from bot.cards import CardEditor
-    from bot import ui as _ui
+    from bot.notify import startup_terminal_fixup
+
     cards = CardEditor(repo, delivery)
     service = JobService(repo, adapter, cfg)
     worker = Worker(repo, adapter, delivery, cfg, cards=cards)
     service.bind_worker(worker)
-    dispatcher = build_dispatcher(cfg, service, cards=cards)
-    # Startup fixup: interrupted cards edited once + one combined notice.
-    try:
-        interrupted = await repo.interrupted_parents()
-        for parent in interrupted:
-            cards.set_phase(parent.id, "interrupted", category="interrupted")
-            await cards.request_render(parent.id, terminal=True)
-        if interrupted:
-            by_chat: dict[int, list] = {}
-            for parent in interrupted:
-                by_chat.setdefault(parent.chat_id, []).append(parent)
-            for chat_id, parents in by_chat.items():
-                markup = None
-                if len(parents) == 1:
-                    markup = _ui.retry_keyboard(parents[0].id)
-                await delivery.send_text(chat_id, _ui.interrupted_notice_text(), reply_markup=markup)
-    except Exception:
-        logger.exception("startup interrupted-card fixup failed")
+    dispatcher = build_dispatcher(cfg, service, cards=cards, notifier=worker.notifier)
+    # Startup fixup: interrupted cards fixed in place + still-owed terminal
+    # summaries sent exactly once (persisted claims; restart-safe).
+    await startup_terminal_fixup(repo, delivery, cards)
 
     try:
         await bot_instance.set_my_commands(
