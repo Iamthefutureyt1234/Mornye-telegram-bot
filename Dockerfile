@@ -23,13 +23,18 @@ COPY --from=node /usr/local/bin/node /usr/local/bin/node
 RUN apt-get update \
     && apt-get install -y --no-install-recommends chromium xvfb \
     && rm -rf /var/lib/apt/lists/*
-ENV CHROME_PATH=/usr/bin/chromium
+# NOTE: do not set CHROME_PATH to the apt Chromium: Mornye prefers its
+# anti-fingerprint CloakBrowser for Turnstile verification and only uses
+# it when CHROME_PATH is unset (or points at CloakBrowser). Apt Chromium
+# stays for system libraries/fonts CloakBrowser needs.
 
 WORKDIR /app
 
 # Install pinned dependencies first for better layer caching.
 COPY requirements.txt ./
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt \
+    && python -m mornye.extensions.cloakbrowser install /opt/cloakbrowser
+ENV CLOAKBROWSER_EXECUTABLE=/opt/cloakbrowser/chrome
 
 # Application code (the bot never ships secrets in the image).
 COPY bot ./bot
