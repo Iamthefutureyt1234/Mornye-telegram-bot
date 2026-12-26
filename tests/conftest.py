@@ -187,36 +187,57 @@ def make_callback_update(
 
 
 class FakeDelivery:
-    """In-memory delivery double capturing texts and documents."""
+    """In-memory delivery double capturing texts, edits and documents."""
 
     def __init__(self) -> None:
         self.texts: list[tuple[int, str]] = []
         self.documents: list[tuple[int, Path, str, str]] = []
+        self.edits: list[tuple[int, int, str, object]] = []
+        self.markups: list[object] = []
+        self.events: list[tuple] = []
         self.fail_documents = False
         self.fail_texts = False
+        self.fail_edits = False
+        self._next_id = 7000
 
     @property
     def texts_text(self) -> list[str]:
         return [text for _, text in self.texts]
 
-    async def send_text(self, chat_id: int, text: str) -> None:
+    @property
+    def all_text(self) -> list[str]:
+        return self.texts_text + [t for _, _, t, _ in self.edits]
+
+    async def send_text(self, chat_id: int, text: str, reply_markup=None) -> int:
         if self.fail_texts:
             from bot.delivery import DeliveryError
-
             raise DeliveryError("Telegram refused a status message.")
+        self._next_id += 1
         self.texts.append((chat_id, text))
+        self.markups.append(reply_markup)
+        self.events.append(("send", chat_id, self._next_id, text))
+        return self._next_id
+
+    async def edit_text(self, chat_id: int, message_id: int, text: str, reply_markup=None) -> None:
+        if self.fail_edits:
+            from bot.delivery import DeliveryError
+            raise DeliveryError("edit failed", permanent=True)
+        self.edits.append((chat_id, message_id, text, reply_markup))
+        self.events.append(("edit", chat_id, message_id, text))
 
     async def send_document(
         self, chat_id: int, path: Path, filename: str, caption: str
-    ) -> None:
+    ) -> int:
         if self.fail_documents:
             from bot.delivery import DeliveryError
-
             raise DeliveryError(
                 "Telegram rejected the upload of the finished file "
                 "(for example: file too large or not permitted)."
             )
+        self._next_id += 1
         self.documents.append((chat_id, Path(path), filename, caption))
+        self.events.append(("document", chat_id, self._next_id, caption))
+        return self._next_id
 
 
 @pytest.fixture
@@ -235,9 +256,11 @@ async def app(tmp_path, request):
     fake = FakeMornye(cfg.download_temp_dir)
     delivery = FakeDelivery()
     service = JobService(repo, fake, cfg)
-    worker = Worker(repo, fake, delivery, cfg)
+    from bot.cards import CardEditor
+    cards = CardEditor(repo, delivery)
+    worker = Worker(repo, fake, delivery, cfg, cards=cards)
     service.bind_worker(worker)
-    dp = build_dispatcher(cfg, service)
+    dp = build_dispatcher(cfg, service, cards=cards)
     session = RecordingSession()
     bot = Bot(token=cfg.telegram_bot_token, session=session)
     try:
@@ -248,6 +271,7 @@ async def app(tmp_path, request):
             delivery=delivery,
             service=service,
             worker=worker,
+            cards=cards,
             dp=dp,
             session=session,
             bot=bot,
@@ -282,9 +306,11 @@ async def live_app(tmp_path, request):
     bot = Bot(token=cfg.telegram_bot_token, session=session)
     delivery = TelegramDelivery(bot)
     service = JobService(repo, fake, cfg)
-    worker = Worker(repo, fake, delivery, cfg)
+    from bot.cards import CardEditor
+    cards = CardEditor(repo, delivery)
+    worker = Worker(repo, fake, delivery, cfg, cards=cards)
     service.bind_worker(worker)
-    dp = build_dispatcher(cfg, service)
+    dp = build_dispatcher(cfg, service, cards=cards)
     try:
         yield SimpleNamespace(
             cfg=cfg,
@@ -293,6 +319,7 @@ async def live_app(tmp_path, request):
             delivery=delivery,
             service=service,
             worker=worker,
+            cards=cards,
             dp=dp,
             session=session,
             bot=bot,

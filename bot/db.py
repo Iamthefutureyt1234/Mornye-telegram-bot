@@ -68,6 +68,7 @@ MIGRATIONS: dict[int, str] = {
         applied_at REAL NOT NULL
     );
     """,
+    2: "ALTER TABLE parent_jobs ADD COLUMN status_message_id INTEGER",
 }
 
 
@@ -109,8 +110,20 @@ async def apply_migrations(conn: aiosqlite.Connection) -> None:
         if version <= current:
             continue
         for statement in MIGRATIONS[version].split(";"):
-            if statement.strip():
-                await conn.execute(statement)
+            statement = statement.strip()
+            if not statement:
+                continue
+            # ALTER ... ADD COLUMN is not idempotent: a crash between the
+            # ALTER and the version row must not crash-loop the next start.
+            m = __import__("re").match(
+                r"ALTER TABLE (\w+) ADD COLUMN (\w+)", statement, __import__("re").I
+            )
+            if m:
+                cur = await conn.execute(f"PRAGMA table_info({m.group(1)})")
+                cols = {row[1] for row in await cur.fetchall()}
+                if m.group(2) in cols:
+                    continue
+            await conn.execute(statement)
         await conn.execute(
             "INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)",
             (version, time.time()),

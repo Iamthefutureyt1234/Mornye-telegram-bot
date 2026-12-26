@@ -57,7 +57,7 @@ class JobService:
     # link submission
     # ------------------------------------------------------------------
 
-    async def submit(self, user_id: int, chat_id: int, text: str) -> SubmitResult:
+    async def submit(self, user_id: int, chat_id: int, text: str, *, defer_wake: bool = False) -> SubmitResult:
         urls = extract_urls(text)
         if not urls:
             return SubmitResult(ok=False, reason="no_url")
@@ -87,7 +87,7 @@ class JobService:
         logger.info(
             "job %s accepted from user %s (%s)", parent.id, user_id, check.kind
         )
-        if self._worker is not None:
+        if self._worker is not None and not defer_wake:
             self._worker.wake()
         return SubmitResult(ok=True, job_id=parent.id, kind=check.kind or "link")
 
@@ -178,3 +178,33 @@ class JobService:
             return CancelOutcome(status=outcome, job_id=job_id)
 
         return CancelOutcome(status="not_found", job_id=job_id)
+
+
+    # ------------------------------------------------------------------
+    # status card + retry
+    # ------------------------------------------------------------------
+
+    async def attach_card(self, job_id: str, message_id: int) -> None:
+        await self._repo.set_parent_card(job_id, message_id)
+
+    def wake_worker(self) -> None:
+        if self._worker is not None:
+            self._worker.wake()
+
+    async def retry(self, user_id: int, parent_id: str) -> str:
+        """Retry only failed/interrupted items; ownership like cancel().
+
+        Returns retried | not_found | not_retryable | limit_user | limit_global.
+        """
+        parent = await self._repo.get_parent(parent_id)
+        if parent is None or (parent.user_id != user_id and not self._cfg.is_owner(user_id)):
+            return "not_found"
+        active = await self._repo.active_parent_count(parent.user_id)
+        if active >= self._cfg.max_active_parent_jobs_per_user:
+            return "limit_user"
+        if await self._repo.queued_item_count() >= self._cfg.max_queued_items_global:
+            return "limit_global"
+        result = await self._repo.retry_parent(parent_id)
+        if result == "retried":
+            self.wake_worker()
+        return result

@@ -15,7 +15,13 @@ from pathlib import Path
 from aiogram import Bot
 from aiogram.client.session import aiohttp
 from aiogram.enums import ParseMode
-from aiogram.exceptions import TelegramAPIError, TelegramUnauthorizedError
+from aiogram.exceptions import (
+    TelegramAPIError,
+    TelegramBadRequest,
+    TelegramForbiddenError,
+    TelegramRetryAfter,
+    TelegramUnauthorizedError,
+)
 from aiogram.types import FSInputFile, User
 
 logger = logging.getLogger(__name__)
@@ -24,10 +30,14 @@ logger = logging.getLogger(__name__)
 class DeliveryError(Exception):
     """Telegram refused or failed the delivery; safe to show the user."""
 
-    def __init__(self, safe_message: str, *, detail: str = "") -> None:
+    def __init__(self, safe_message: str, *, detail: str = "", retry_after: float | None = None,
+                 permanent: bool = False, not_modified: bool = False) -> None:
         super().__init__(safe_message)
         self.safe_message = safe_message
         self.detail = detail or safe_message
+        self.retry_after = retry_after
+        self.permanent = permanent
+        self.not_modified = not_modified
 
 
 class TelegramDelivery:
@@ -36,30 +46,53 @@ class TelegramDelivery:
     def __init__(self, bot: Bot) -> None:
         self._bot = bot
 
-    async def send_text(self, chat_id: int, text: str) -> None:
+    async def send_text(self, chat_id: int, text: str, reply_markup=None) -> int:
         try:
-            await self._bot.send_message(
+            msg = await self._bot.send_message(
                 chat_id=chat_id,
                 text=text[:4096],
                 parse_mode=ParseMode.HTML,
                 disable_web_page_preview=True,
+                reply_markup=reply_markup,
             )
+            return msg.message_id
+        except TelegramRetryAfter as exc:
+            raise DeliveryError("flood", detail=str(exc), retry_after=float(exc.retry_after)) from exc
+        except (TelegramForbiddenError, TelegramBadRequest) as exc:
+            raise DeliveryError("permanent", detail=str(exc), permanent=True) from exc
         except TelegramAPIError as exc:
-            raise DeliveryError(
-                "Telegram refused a status message for this chat.",
-                detail=str(exc),
-            ) from exc
+            raise DeliveryError("Telegram refused a status message.", detail=str(exc)) from exc
+
+    async def edit_text(self, chat_id: int, message_id: int, text: str, reply_markup=None) -> None:
+        try:
+            await self._bot.edit_message_text(
+                chat_id=chat_id, message_id=message_id, text=text[:4096],
+                parse_mode=ParseMode.HTML, disable_web_page_preview=True,
+                reply_markup=reply_markup,
+            )
+        except TelegramRetryAfter as exc:
+            raise DeliveryError("flood", detail=str(exc), retry_after=float(exc.retry_after)) from exc
+        except TelegramBadRequest as exc:
+            detail = str(exc).lower()
+            if "not modified" in detail:
+                raise DeliveryError("not modified", detail=str(exc), not_modified=True) from exc
+            raise DeliveryError("permanent", detail=str(exc), permanent=True) from exc
+        except TelegramForbiddenError as exc:
+            raise DeliveryError("permanent", detail=str(exc), permanent=True) from exc
+        except TelegramAPIError as exc:
+            raise DeliveryError("edit failed", detail=str(exc)) from exc
 
     async def send_document(
         self, chat_id: int, path: Path, filename: str, caption: str
-    ) -> None:
+    ) -> int:
         try:
-            await self._bot.send_document(
+            msg = await self._bot.send_document(
                 chat_id=chat_id,
                 document=FSInputFile(path=path, filename=filename),
                 caption=caption[:1024] or None,
                 parse_mode=ParseMode.HTML,
             )
+            return msg.message_id
         except TelegramAPIError as exc:
             raise DeliveryError(
                 "Telegram rejected the upload of the finished file "

@@ -44,6 +44,7 @@ def _row_to_parent(row: aiosqlite.Row) -> ParentJob:
         updated_at=row["updated_at"],
         error_category=row["error_category"],
         error_message=row["error_message"],
+        status_message_id=row["status_message_id"] if "status_message_id" in row.keys() else None,
     )
 
 
@@ -514,6 +515,71 @@ class Repository:
                 items,
             )
         return parents, items
+
+    # ------------------------------------------------------------------
+    # status card + retry
+    # ------------------------------------------------------------------
+
+    async def set_parent_card(self, parent_id: str, message_id: int) -> None:
+        async with self._tx():
+            await self._conn.execute(
+                "UPDATE parent_jobs SET status_message_id = ?, updated_at = ? WHERE id = ?",
+                (message_id, now_ts(), parent_id),
+            )
+
+    async def retry_parent(self, parent_id: str) -> str:
+        """Reset only failed/interrupted items (never completed ones).
+
+        Returns: retried | not_retryable.  A resolve-failed parent with no
+        items goes back to the expansion queue.  Unsupported / too-large
+        failures are not retryable.  Atomic: double-tap second call finds
+        nothing resettable.
+        """
+        parent = await self.get_parent(parent_id)
+        if parent is None or parent.status not in (JobStatus.FAILED, JobStatus.INTERRUPTED):
+            return "not_retryable"
+        counts = await self.item_counts(parent_id)
+        async with self._tx():
+            if counts.total == 0:
+                if parent.error_category in ("unsupported_link", "file_too_large"):
+                    return "not_retryable"
+                cur = await self._conn.execute(
+                    "UPDATE parent_jobs SET status='queued', cancel_requested=0,"
+                    " error_category=NULL, error_message=NULL, updated_at=?"
+                    " WHERE id=? AND status IN ('failed','interrupted')",
+                    (now_ts(), parent_id),
+                )
+                return "retried" if cur.rowcount else "not_retryable"
+            cur = await self._conn.execute(
+                "UPDATE item_jobs SET status='queued', cancel_requested=0,"
+                " error_category=NULL, error_message=NULL, output_filename=NULL,"
+                " output_size=NULL, output_format=NULL, updated_at=?"
+                " WHERE parent_id=? AND status IN ('failed','interrupted')"
+                " AND COALESCE(error_category,'') NOT IN ('unsupported_link','file_too_large')",
+                (now_ts(), parent_id),
+            )
+            if not cur.rowcount:
+                return "not_retryable"
+            await self._conn.execute(
+                "UPDATE parent_jobs SET status='queued', cancel_requested=0,"
+                " error_category=NULL, error_message=NULL, updated_at=? WHERE id=?",
+                (now_ts(), parent_id),
+            )
+        return "retried"
+
+    async def interrupted_parents(self) -> list[ParentJob]:
+        rows = await self._fetchall(
+            "SELECT * FROM parent_jobs WHERE status='interrupted' ORDER BY created_at"
+        )
+        return [_row_to_parent(r) for r in rows]
+
+    async def failed_item_titles(self, parent_id: str) -> list[str]:
+        rows = await self._fetchall(
+            "SELECT title FROM item_jobs WHERE parent_id=? AND status IN ('failed','interrupted')"
+            " ORDER BY item_index",
+            (parent_id,),
+        )
+        return [r["title"] or "بدون عنوان" for r in rows]
 
     # ------------------------------------------------------------------
     # user preferences

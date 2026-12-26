@@ -59,6 +59,7 @@ class ErrorCategory(str, Enum):
     PROVIDER_ERROR = "provider_error"
     DOWNLOAD_ERROR = "download_error"
     TELEGRAM_DELIVERY_ERROR = "telegram_delivery_error"
+    FILE_TOO_LARGE = "file_too_large"
     CANCELLED = "cancelled"
     INTERRUPTED = "interrupted"
     PERSISTENCE_ERROR = "persistence_error"
@@ -88,6 +89,7 @@ class ParentJob:
     updated_at: float
     error_category: str | None = None
     error_message: str | None = None
+    status_message_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -125,15 +127,16 @@ class ItemCounts:
         return self.completed + self.failed + self.cancelled + self.interrupted
 
     def as_line(self) -> str:
-        parts = [
-            f"{self.completed} done",
-            f"{self.failed} failed",
-            f"{self.cancelled} cancelled",
-        ]
-        if self.interrupted:
-            parts.append(f"{self.interrupted} interrupted")
-        parts.append(f"{self.queued + self.running} pending")
-        return ", ".join(parts)
+        fa = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
+        def n(v): return str(v).translate(fa)
+        parts = []
+        if self.completed: parts.append(f"{n(self.completed)} تموم")
+        if self.failed: parts.append(f"{n(self.failed)} ناموفق")
+        if self.cancelled: parts.append(f"{n(self.cancelled)} لغوشده")
+        if self.interrupted: parts.append(f"{n(self.interrupted)} ناتموم")
+        pending = self.queued + self.running
+        if pending: parts.append(f"{n(pending)} مونده")
+        return "، ".join(parts) or "—"
 
 
 @dataclass(frozen=True)

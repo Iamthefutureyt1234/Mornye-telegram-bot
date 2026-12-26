@@ -55,7 +55,7 @@ class AccessMiddleware(BaseMiddleware):
         if chat is not None and chat.type == "private":
             try:
                 if callback is not None:
-                    await callback.answer("Access denied.", show_alert=False)
+                    await callback.answer("دسترسی نداری.", show_alert=False)
                 elif message is not None:
                     await message.answer(DENIAL_TEXT)
             except Exception:

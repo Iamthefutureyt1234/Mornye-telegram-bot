@@ -19,10 +19,10 @@ from tests.fakes import TRACK_URL
 async def test_start_text_covers_usage_privacy_and_disclaimer(app) -> None:
     await send_message(app, OWNER, "/start")
     text = sent_texts(app)[-1]
-    assert "Mornye private bot" in text
-    assert "allowlisted" in text
-    assert "not affiliated" in text
-    assert "operator" in text
+    assert "لینک آهنگ رو بفرست" in text
+    assert "خصوصیه" in text
+    assert "وابسته نیست" in text
+    assert "مدیر" in text
 
 
 async def test_help_lists_commands_and_link_rules(app) -> None:
@@ -30,15 +30,15 @@ async def test_help_lists_commands_and_link_rules(app) -> None:
     text = sent_texts(app)[-1]
     for command in ("/settings", "/queue", "/history", "/cancel", "/start"):
         assert command in text
-    assert "one" in text  # one link per message
+    assert "یه" in text  # one link per message
     assert "Spotify" in text  # from adapter link labels
-    assert "not affiliated" in text
+    assert "وابسته نیست" in text
 
 
 async def test_settings_shows_supported_quality_buttons(app) -> None:
     await send_message(app, OWNER, "/settings")
     method = [m for m in app.session.requests if isinstance(m, SendMessage)][-1]
-    assert "quality" in (method.text or "").lower()
+    assert "کیفیت" in (method.text or "")
     buttons = [
         button
         for row in (method.reply_markup.inline_keyboard if method.reply_markup else [])
@@ -70,7 +70,7 @@ async def test_malformed_callback_payload_is_answered_safely(app) -> None:
 
 async def test_queue_empty_then_shows_job_with_cancel_button(app) -> None:
     await send_message(app, OWNER, "/queue")
-    assert "empty" in sent_texts(app)[-1]
+    assert "خالیه" in sent_texts(app)[-1]
 
     await send_message(app, OWNER, TRACK_URL)
     await app.worker.run_once()  # expansion only
@@ -92,18 +92,18 @@ async def test_history_shows_completed_job(app) -> None:
     await run_worker_until_done(app)
     await send_message(app, OWNER, "/history")
     text = sent_texts(app)[-1]
-    assert "completed" in text
-    assert "1 done" in text
+    assert "تموم‌شده" in text
+    assert "۱ تموم" in text
 
 
 async def test_cancel_without_argument_shows_usage(app) -> None:
     await send_message(app, OWNER, "/cancel")
-    assert "Usage" in sent_texts(app)[-1]
+    assert "این‌جوری بزن" in sent_texts(app)[-1]
 
 
 async def test_cancel_unknown_id_is_not_found(app) -> None:
     await send_message(app, OWNER, "/cancel deadbeef0000")
-    assert "not found" in sent_texts(app)[-1].lower()
+    assert "پیدا نکردم" in sent_texts(app)[-1]
 
 
 async def test_user2_cannot_see_or_cancel_owner_jobs(app) -> None:
@@ -113,7 +113,7 @@ async def test_user2_cannot_see_or_cancel_owner_jobs(app) -> None:
 
     # USER2 does not own the job: nothing is disclosed.
     await send_message(app, USER2, f"/cancel {job_id}")
-    assert "not found" in sent_texts(app)[-1].lower()
+    assert "پیدا نکردم" in sent_texts(app)[-1]
 
     rows = await app.service.queue_rows(USER2)
     assert rows == []

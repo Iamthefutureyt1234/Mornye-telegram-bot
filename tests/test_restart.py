@@ -118,5 +118,5 @@ async def test_graceful_shutdown_interrupts_active_item(app) -> None:
     assert items[0].status == JobStatus.INTERRUPTED
     assert items[0].error_category == "interrupted"
     assert parents[0].status == JobStatus.INTERRUPTED
-    assert any("interrupted" in t for t in app.delivery.texts_text)
+    assert any("قطع شد" in t for t in app.delivery.all_text)
     assert app.fake.temp_files() == []

@@ -41,7 +41,7 @@ async def test_cancel_queued_album_via_command(app) -> None:
     await _expand(app, job_id)
 
     await send_message(app, OWNER, f"/cancel {job_id}")
-    assert "cancelled 3 pending item(s)" in sent_texts(app)[-1]
+    assert "لغو شد" in sent_texts(app)[-1]
 
     items = await app.repo.parent_items(job_id)
     assert all(i.status == JobStatus.CANCELLED for i in items)
@@ -58,7 +58,7 @@ async def test_cancel_queued_job_via_callback_button(app) -> None:
 
     await send_callback(app, OWNER, f"cancelp:{job_id}")
     answers = [m for m in app.session.requests if isinstance(m,AnswerCallbackQuery)]
-    assert answers and "Cancelled 3 pending item(s)" in (answers[-1].text or "")
+    assert answers and "لغو شد" in (answers[-1].text or "")
     items = await app.repo.parent_items(job_id)
     assert all(i.status == JobStatus.CANCELLED for i in items)
 
@@ -71,7 +71,7 @@ async def test_repeated_cancel_press_is_idempotent(app) -> None:
     await send_callback(app, OWNER, f"cancelp:{job_id}")  # double press
 
     answers = [m for m in app.session.requests if isinstance(m, AnswerCallbackQuery)]
-    assert answers and "Already finished" in (answers[-1].text or "")
+    assert answers and "قبلاً تموم شده" in (answers[-1].text or "")
     items = await app.repo.parent_items(job_id)
     assert all(i.status == JobStatus.CANCELLED for i in items)
     # No duplicate aggregate side effects: queue view still empty.
@@ -93,7 +93,7 @@ async def test_cancel_single_queued_item_leaves_siblings(app) -> None:
     assert len(app.delivery.documents) == 2
     counts = await app.repo.item_counts(job_id)
     assert counts.completed == 2 and counts.cancelled == 1
-    assert any("2 delivered, 0 failed, 1 cancelled" in t for t in app.delivery.texts_text)
+    assert any("۲ تا رسید" in t and "۱ تا لغو شد" in t for t in app.delivery.all_text)
 
 
 async def test_cancel_pending_parent_before_expansion(app) -> None:
@@ -115,7 +115,7 @@ async def test_cancel_running_item_is_best_effort_and_cleans_up(app) -> None:
     assert await _item_status(app, job_id) == JobStatus.RUNNING
 
     await send_message(app, OWNER, f"/cancel {job_id}")
-    assert "best-effort" in sent_texts(app)[-1]
+    assert "سعی می‌کنم نگه دارم" in sent_texts(app)[-1]
 
     async def is_cancelled():
         return await _item_status(app, job_id) == JobStatus.CANCELLED
@@ -127,7 +127,7 @@ async def test_cancel_running_item_is_best_effort_and_cleans_up(app) -> None:
     item = (await app.repo.parent_items(job_id))[0]
     assert item.status == JobStatus.CANCELLED
     assert item.error_category == "cancelled"
-    assert any("best effort" in t for t in app.delivery.texts_text)
+    assert any("لغو شد" in t for t in app.delivery.all_text)
     # The partially-downloaded temp file was removed.
     assert app.fake.temp_files() == []
 
@@ -147,8 +147,8 @@ async def test_unstoppable_download_finishes_normally_after_cancel_request(app) 
 
     await send_message(app, OWNER, f"/cancel {job_id}")
     reply = sent_texts(app)[-1]
-    assert "best-effort" in reply
-    assert "finishes normally" in reply
+    assert "سعی می‌کنم نگه دارم" in reply
+    assert "تموم می‌شه" in reply
 
     async def is_completed():
         return await _item_status(app, job_id) == JobStatus.COMPLETED
@@ -171,6 +171,6 @@ async def test_cancel_other_users_job_as_non_owner_is_not_found(app) -> None:
     # Reverse: USER2 cannot touch OWNER's job.
     owner_job = await _submit(app, TRACK_URL, user=OWNER)
     await send_message(app, USER2, f"/cancel {owner_job}")
-    assert "not found" in sent_texts(app)[-1].lower()
+    assert "پیدا نکردم" in sent_texts(app)[-1]
     parent = await app.repo.get_parent(owner_job)
     assert parent is not None and parent.status == JobStatus.QUEUED

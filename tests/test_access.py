@@ -37,7 +37,7 @@ async def test_unauthorized_callback_is_denied(app) -> None:
     answers = [
         m for m in app.session.requests if isinstance(m, AnswerCallbackQuery)
     ]
-    assert answers and answers[0].text == "Access denied."
+    assert answers and answers[0].text == "دسترسی نداری."
     assert await app.repo.get_pref(OUTSIDER, "quality") is None
 
 
@@ -52,7 +52,7 @@ async def test_unauthorized_group_message_stays_silent(app) -> None:
 
 async def test_authorized_users_pass(app) -> None:
     await send_message(app, OWNER, "/start")
-    assert any("Mornye private bot" in t for t in sent_texts(app))
+    assert any("لینک آهنگ رو بفرست" in t for t in sent_texts(app))
     await send_message(app, USER2, "/queue")
     assert len(sent_texts(app)) >= 2
 

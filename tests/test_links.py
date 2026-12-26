@@ -33,8 +33,8 @@ async def _submit(app, url: str, user: int = OWNER) -> str:
 async def test_single_supported_link_is_queued(app) -> None:
     job_id = await _submit(app, TRACK_URL)
     text = sent_texts(app)[-1]
-    assert job_id in text
-    assert "Queued" in text
+    assert job_id not in text  # no job ids on the card
+    assert "تو صفی" in text
     # The handler performs no provider work inline.
     assert app.fake.calls == []
 
@@ -55,20 +55,20 @@ async def test_trailing_punctuation_is_stripped_from_link(app) -> None:
 
 async def test_multiple_links_in_one_message_are_rejected(app) -> None:
     await send_message(app, OWNER, f"{TRACK_URL} and {ALBUM_URL}")
-    assert "one link per message" in sent_texts(app)[-1].lower()
+    assert "یه لینک" in sent_texts(app)[-1]
     assert await app.repo.user_parents(OWNER) == []
     assert app.fake.calls == []
 
 
 async def test_text_without_link_gets_guidance(app) -> None:
     await send_message(app, OWNER, "hello there")
-    assert "only understand commands" in sent_texts(app)[-1]
+    assert "فقط لینک آهنگ می‌فهمم" in sent_texts(app)[-1]
     assert await app.repo.user_parents(OWNER) == []
 
 
 async def test_unsupported_link_rejected_before_any_work(app) -> None:
     await send_message(app, OWNER, UNSUPPORTED_URL)
-    assert "one supported music link" in sent_texts(app)[-1]
+    assert "نمی‌شناسم" in sent_texts(app)[-1]
     assert await app.repo.user_parents(OWNER) == []
     assert app.fake.calls == []
 
@@ -81,7 +81,7 @@ async def test_amazon_link_rejected_like_mornye_does(app) -> None:
 
 async def test_catalogue_link_reports_known_kind(app) -> None:
     await send_message(app, OWNER, TIDAL_URL)
-    assert "track request" in sent_texts(app)[-1]
+    assert "لینک آهنگ" in sent_texts(app)[-1]
     assert app.fake.calls == []
 
 
@@ -109,8 +109,8 @@ async def test_per_user_limit_blocks_floods(app) -> None:
     await _submit(app, TRACK_URL)
     await send_message(app, OWNER, ALBUM_URL)
     text = sent_texts(app)[-1]
-    assert "already have 1 active" in text
-    assert "limit 1" in text
+    assert "۱ تا کار فعال" in text
+    assert "سقفش ۱" in text
     parents = await app.repo.user_parents(OWNER)
     assert len(parents) == 1
 
@@ -125,7 +125,7 @@ async def test_global_queue_limit_is_enforced_before_persisting(app) -> None:
     await app.worker.run_once()  # expansion -> 3 queued items
     await send_message(app, OWNER, TRACK_URL)
     text = sent_texts(app)[-1]
-    assert "queue is full" in text
+    assert "صف دانلود سرور پره" in text
     parents = await app.repo.user_parents(OWNER)
     assert len(parents) == 1
 
@@ -138,7 +138,7 @@ async def test_album_expansion_creates_item_jobs(app) -> None:
     items = await app.repo.parent_items(job_id)
     assert len(items) == 3
     assert all(item.status == JobStatus.QUEUED for item in items)
-    assert any("3 item jobs" in t for t in app.delivery.texts_text)
+    assert any("باز می‌کنم" in t or "آلبوم" in t for t in app.delivery.all_text)
 
 
 async def test_playlist_expansion_creates_item_jobs(app) -> None:
@@ -157,7 +157,7 @@ async def test_metadata_failure_marks_parent_failed(app) -> None:
     assert parents[0].request_type == "unknown"
     items = await app.repo.parent_items(parents[0].id)
     assert items == []
-    assert any("could not resolve" in t for t in app.delivery.texts_text)
+    assert any("نشد بگیرمش" in t for t in app.delivery.all_text)
     # No documents were attempted for a failed resolution.
     assert app.delivery.documents == []
 

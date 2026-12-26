@@ -50,7 +50,7 @@ async def test_telegram_rejecting_upload_fails_item_honestly(live_app) -> None:
     assert items[0].status == JobStatus.FAILED
     assert items[0].error_category == ErrorCategory.TELEGRAM_DELIVERY_ERROR.value
     texts = " ".join(sent_texts(live_app))
-    assert "could not deliver" in texts
+    assert "قبول نکرد" in texts
     # Exactly one upload attempt - no retry loop.
     documents = [
         m for m in live_app.session.requests if isinstance(m, SendDocument)
