@@ -21,7 +21,7 @@ COPY --from=node /usr/local/bin/node /usr/local/bin/node
 # solved in a real Chromium. Without it verification fails and the gateway
 # pauses the provider ("verification paused after a failed attempt").
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends chromium \
+    && apt-get install -y --no-install-recommends chromium xvfb \
     && rm -rf /var/lib/apt/lists/*
 ENV CHROME_PATH=/usr/bin/chromium
 
