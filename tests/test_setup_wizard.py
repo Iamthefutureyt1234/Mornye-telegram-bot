@@ -147,6 +147,9 @@ def test_interactive_registry_flow_installs_selection(tmp_path: Path) -> None:
 
 
 def test_interactive_registry_default_choice_uses_community_url(tmp_path: Path) -> None:
+    # The default must be the unified registry: plain registry.json is
+    # JavaScript-only and lacks the Python utilities metadata extension.
+    assert DEFAULT_REGISTRY_URL.endswith("/registry-unified.json")
     manager = FakeExtensionManager(entries=[FakeRegistryEntry("utilities")])
     wizard, _ = build_wizard(tmp_path, [TOKEN, GOOD_IDS, "1", "", "all"], manager=manager)
     assert wizard.run() == 0

@@ -49,9 +49,12 @@ from bot.config import (
 )
 
 #: The community extension registry referenced by Mornye's own docs.  Purely a
-#: default suggestion: replace it with any registry.json URL you trust.
+#: default suggestion: replace it with any registry URL you trust.  The
+#: *unified* registry is required for Mornye-Python: the plain registry.json
+#: is JavaScript-only and lacks the Python `utilities` metadata extension,
+#: without which link resolution fails on a fresh install.
 DEFAULT_REGISTRY_URL = (
-    "https://raw.githubusercontent.com/mornyeapp/Mornye-Extension/main/registry.json"
+    "https://raw.githubusercontent.com/mornyeapp/Mornye-Extension/main/registry-unified.json"
 )
 
 ENV_HEADER = """\

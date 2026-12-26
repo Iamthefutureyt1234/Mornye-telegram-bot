@@ -31,7 +31,7 @@ Two consequences for this bot:
 ## Deploy steps
 
 1. Create the server at <https://dashboard.katabump.com> (Python type,
-   Python 3.11 or 3.12 — the pinned `mornye==2.0.6` requires ≥3.11).
+   Python 3.11 or 3.12 — the pinned `mornye==2.3.7` requires ≥3.11).
 2. Get the code onto the server. Easiest from the console:
    `git clone <your-repo-url> .` — or upload a ZIP of the project in the
    **Files** tab and unzip it there. `requirements.txt` and `main.py` must

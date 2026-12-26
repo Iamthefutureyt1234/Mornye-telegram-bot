@@ -1,10 +1,29 @@
 # Single-instance private bot: one polling process, secrets from the
 # environment, all durable state under /app/data (bind-mounted).
+#
+# Node.js is required at runtime: Mornye's JavaScript download-provider
+# extensions run through a Node bridge (Node >= 16), and Mornye's own
+# auto-install fallback uses apt, which the non-root botuser cannot run.
+# The Node binary is copied from the official node image instead.
+FROM node:22-bookworm-slim AS node
+
 FROM python:3.12-slim
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1
+
+# Node.js runtime for Mornye JS extensions (binary only; no npm needed).
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
+
+# Chromium for Mornye's signed-session browser solver: gateway providers
+# (qobuz-web, deezer, ...) verify the device through a Turnstile challenge
+# solved in a real Chromium. Without it verification fails and the gateway
+# pauses the provider ("verification paused after a failed attempt").
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends chromium \
+    && rm -rf /var/lib/apt/lists/*
+ENV CHROME_PATH=/usr/bin/chromium
 
 WORKDIR /app
 
@@ -25,6 +44,8 @@ VOLUME /app/data
 
 # Defaults for the environment file the operator supplies via
 # docker run --env-file .env (or compose "env_file:").
+# /app/data MUST be a persistent volume: it holds the bot database and
+# Mornye's signed-session state (see README "Persistent data and backups").
 ENV DATABASE_PATH=/app/data/bot.sqlite3 \
     DOWNLOAD_TEMP_DIR=/app/data/tmp \
     MORNYE_CONFIG_DIR=/app/data/mornye

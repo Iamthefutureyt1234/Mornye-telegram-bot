@@ -42,7 +42,7 @@ no multi-tenant anything. Exactly one polling process per bot token.
 
 ## Prerequisites
 
-- **Python 3.11+** (the pinned `mornye==2.0.6` requires ≥3.11; 3.12 recommended).
+- **Python 3.11+** (the pinned `mornye==2.3.7` requires ≥3.11; 3.12 recommended).
 - A Telegram account and a bot token from [@BotFather](https://t.me/BotFather).
 - The numeric Telegram user ID of every person allowed to use the bot.
   **For a private bot that is just your own ID** — put it in once; the first
@@ -61,11 +61,11 @@ Pinned dependencies (`requirements.txt`):
 aiogram==3.32.0        # Telegram Bot API (long polling)
 aiohttp-socks==0.9.2   # proxy support for the Telegram connection
 aiosqlite==0.22.1      # async SQLite
-mornye==2.0.6           # music lookup/download engine (adapter-verified)
+mornye==2.3.7           # music lookup/download engine (adapter-verified)
 python-dotenv==1.2.2   # loads .env written by the setup wizard
 ```
 
-The bot was implemented against the **verified** `mornye==2.0.6` API surface
+The bot was implemented against the **verified** `mornye==2.3.7` API surface
 (`AsyncMornye`, `download_request`/`DownloadReport`, `get_playlist`,
 `parse_catalogue_url`, `ExtensionManager`, `MORNYE_DATA_DIR`, the six
 canonical quality tiers). If you upgrade `mornye`, re-read the adapter
@@ -135,11 +135,14 @@ is something *you* choose. The bot supports two operator-selected sources,
 and both are first-class:
 
 **A. Registry URL — `MORNYE_REGISTRIES`** (what the wizard's options 1/2
-write). Comma-separated `https://` URLs of `registry.json` files, e.g. the
-community registry the wizard suggests:
+write). Comma-separated `https://` URLs of registry files, e.g. the
+community registry the wizard suggests. Use the **unified** registry for
+Mornye-Python: the plain `registry.json` is JavaScript-only and does not
+include the Python `utilities` metadata extension, without which Spotify /
+Tidal metadata resolution fails on a fresh install:
 
 ```
-MORNYE_REGISTRIES=https://raw.githubusercontent.com/mornyeapp/Mornye-Extension/main/registry.json
+MORNYE_REGISTRIES=https://raw.githubusercontent.com/mornyeapp/Mornye-Extension/main/registry-unified.json
 ```
 
 With URLs configured the bot passes them to every Mornye client
@@ -170,6 +173,22 @@ Both sources can be combined; the local folder wins for anything it
 contains. The `setup.py` wizard installs from either source immediately
 (independent of the bot's startup sync), so you can verify your choice
 before the first real link.
+
+**Install several download providers, not one.** Mornye tries providers
+with automatic fallback, but fallback only helps when more than one provider
+is installed. Some providers (e.g. `qobuz-web`) talk to a third-party
+gateway with a signed session: if device verification fails, the gateway
+pauses verification for a cooldown ("verification paused after a failed
+attempt") and that provider is unusable until it expires. With e.g.
+`tidal-web`, `deezer`, `amazon` and `qobuz-web` all installed, one paused
+gateway no longer fails the whole job. Respect cooldowns — retrying harder
+does not shorten them. JavaScript providers also need **Node.js ≥ 16** on
+the host (the included Dockerfile provides it; a bare Python host may not),
+and gateway verification needs a **Chromium-based browser** for Mornye's
+signed-session solver (Turnstile challenge): install Chromium or point
+`CHROME_PATH` at a Chrome/Chromium binary. Without a browser, verification
+fails on a headless host and every gateway provider ends up paused — the
+Dockerfile installs Chromium for exactly this reason.
 
 Notes that still apply:
 
@@ -231,7 +250,7 @@ must live on a real volume — that is the bot's memory.
 [KataBump](https://dashboard.katabump.com) offers a free Python/Node.js bot
 host (308 MB RAM, 716 MB disk, 25% CPU). The bot runs there as-is:
 
-1. Create a **Python** server (choose Python 3.11/3.12 — `mornye==2.0.6`
+1. Create a **Python** server (choose Python 3.11/3.12 — `mornye==2.3.7`
    requires ≥3.11).
 2. Get the code to the server root (`git clone <your repo> .` in the
    console, or upload a ZIP in the Files tab and unzip it).
@@ -362,7 +381,15 @@ Everything durable lives under `./data` (or wherever your env points):
 | Path | Contents |
 | --- | --- |
 | `data/bot.sqlite3` (+WAL files) | parent/item jobs, statuses, history, user preferences, schema version |
-| `data/mornye/` | Mornye's own state: installed extensions, registry/trust settings, caches (`data/mornye/.cache`) |
+| `data/mornye/` | Mornye's own state: installed extensions, registry/trust settings, caches (`data/mornye/.cache`), and **signed-session state** for gateway providers |
+
+`MORNYE_CONFIG_DIR` (`data/mornye`) **must be on a persistent volume**.
+Gateway providers keep their verified signed session there; if the directory
+is wiped on every redeploy/renew (a classic free-host trap), every restart
+re-runs device verification, which can fail or hit a browser challenge a
+headless host cannot solve — surfacing as repeated "verification paused"
+failures. The same applies to `DATABASE_PATH`; only `DOWNLOAD_TEMP_DIR` is
+disposable.
 
 Back up by stopping the bot and copying `data/` (or snapshot the volume).
 Restoring = putting `data/` back and starting; queued jobs resume, running
@@ -492,7 +519,7 @@ best-effort-running cancellation; upload success and failure; temp cleanup
 on every terminal path; graceful shutdown; HTML escaping and secret
 redaction; proxy configuration and the startup retry loop (fake bot, no
 network). Two offline contract tests exercise the *real* pinned
-`mornye` 2.0.6 package (link detection, capability probes, and the
+`mornye` 2.3.7 package (link detection, capability probes, and the
 "utilities extension missing" translation) without network or credentials.
 Additional suites cover the setup wizard (scripted answers, fake extension
 manager, `.env` rendering/backup), the local-archive installer

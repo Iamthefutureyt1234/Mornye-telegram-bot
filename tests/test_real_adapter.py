@@ -1,6 +1,6 @@
 """Offline contract tests for the real Mornye adapter.
 
-These exercise the pinned ``mornye==2.0.6`` package WITHOUT credentials and
+These exercise the pinned ``mornye==2.3.7`` package WITHOUT credentials and
 WITHOUT provider network traffic:
 
 - ``check_link`` uses Mornye's own offline catalogue parser,

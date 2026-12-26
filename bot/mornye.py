@@ -4,7 +4,7 @@ The rest of the bot talks to the :class:`MornyeAdapter` protocol only, so
 tests inject a fake and future Mornye API changes stay localized to this
 module.
 
-Verified against the pinned ``mornye==2.0.6`` wheel (source inspected and
+Verified against the pinned ``mornye==2.3.7`` wheel (source inspected and
 runtime-probed before this module was written):
 
 - ``AsyncMornye(output_dir=..., services=..., quality=..., ...)`` constructor,
@@ -601,12 +601,21 @@ class RealMornyeAdapter:
                 detail=str(exc),
             )
         message = str(exc)
-        if "utilities extension is not installed" in message or "utilities.sflx" in message:
+        if (
+            "utilities extension is not installed" in message
+            or "utilities.sflx" in message
+            # Any unexpected startup/resolve failure on a bare install (no
+            # metadata extension at all) is most usefully reported as the
+            # missing-extensions operator hint, not as generic backend
+            # noise: without extensions nothing can resolve anyway, and the
+            # raw exception (proxy parsing, import quirks, ...) misleads.
+            or (context in ("startup", "resolve") and not self.metadata_ready())
+        ):
             return ProviderError(
                 "Mornye metadata extensions are not installed on this server. "
                 "Ask the operator to install the extensions they trust (see "
                 "the README section on Mornye setup).",
-                detail=message,
+                detail=f"{type(exc).__name__}: {message[:300]}",
             )
         logger.warning("mornye %s failure: %s: %s", context, type(exc).__name__, message)
         return ProviderError(
