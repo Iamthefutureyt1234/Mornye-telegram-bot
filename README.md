@@ -325,6 +325,9 @@ override). Every variable:
 | `MAX_QUEUED_ITEMS_GLOBAL` | no | `100` | Global queued-item limit. |
 | `TELEGRAM_UPLOAD_LIMIT_MB` | no | `50` | Telegram bot upload ceiling; larger files fail with a clear message. |
 | `SHUTDOWN_GRACE_S` | no | `20` | Seconds the shutdown waits for the active download. |
+| `VNC_PASSWORD` | no | empty (off) | **Temporary debugging only.** Setting it opens a time-boxed VNC window onto the Mornye solver display for manual Turnstile verification (see [below](#temporary-vnc-window-for-manual-verification)). Remove it and restart immediately after use. |
+| `VNC_PORT` | no | `PORT`, else `5901` | TCP port x11vnc listens on when `VNC_PASSWORD` is set. Explicit `VNC_PORT` wins over the platform-allocated `PORT`. |
+| `VNC_TIMEOUT_MINUTES` | no | `30` | Minutes before the VNC window auto-closes (1–120). Xvfb stays up until shutdown so a live solve is not destroyed. |
 
 All are read once at startup and validated **fail-fast** with
 operator-facing messages. No real token ships in this repository; `.env`,
@@ -394,6 +397,50 @@ disposable.
 Back up by stopping the bot and copying `data/` (or snapshot the volume).
 Restoring = putting `data/` back and starting; queued jobs resume, running
 work is reported as interrupted. `data/tmp` is disposable by design.
+
+## Temporary VNC window for manual verification
+
+Gateway providers verify the device through a Cloudflare Turnstile
+challenge that Mornye's solver auto-clicks in a headed Chromium on an X
+display. If Cloudflare distrusts the host's IP (common for datacenter
+ranges), the auto-click never verifies and every attempt just extends the
+"verification paused" cooldown. The remaining proof is a human clicking
+the same checkbox **on the server itself**, so the verified signed session
+lands in `MORNYE_CONFIG_DIR` and later jobs reuse it.
+
+Setting `VNC_PASSWORD` opens a time-boxed window for exactly that:
+
+1. Wait out any active verification cooldown first — a manual attempt
+   during cooldown is refused before the browser even opens, and each
+   failed attempt extends the pause.
+2. Set a **fresh random** `VNC_PASSWORD` (at least 8 characters; classic
+   VNC auth uses only the first 8, so make those random) and, on hosts
+   that allocate one public port, `VNC_PORT` to that allocation (explicit
+   `VNC_PORT` wins over the platform `PORT`; default 5901). Point the
+   host panel's image/port field at the same number. Optionally set
+   `VNC_TIMEOUT_MINUTES` (default 30).
+3. Restart the bot. Startup logs `VNC debugging window OPEN on port ...`;
+   the bot starts Xvfb (`:99`), exports `DISPLAY` + `TS_DEBUG_VISIBLE=1`
+   before Mornye loads (so the solver browser stays on-screen), and serves
+   the display with x11vnc, password-protected, one client at a time.
+   You do **not** set `TS_DEBUG_VISIBLE` yourself.
+4. Connect with a VNC viewer **before** sending a test link. For a
+   non-standard port use the double-colon form, e.g. TigerVNC:
+   `vncviewer host.example::26649` (`host:26649` would mean display
+   26649, i.e. port 32549). The desktop is blank until a job starts the
+   solver browser.
+5. Send **one** test link to the bot and click the Turnstile checkbox in
+   the VNC window when the challenge page appears. Do not retry in a loop
+   if it fails — check the logs and the cooldown first.
+6. Afterwards **remove `VNC_PASSWORD`** (and any `TS_DEBUG_VISIBLE` you set
+   manually) and restart. The window also auto-closes after the timeout,
+   but removing the password is what keeps it closed.
+
+Security: classic VNC/RFB traffic is **unencrypted** and authentication
+uses only the first 8 password characters. Treat this as a one-shot
+debugging aid on a throwaway password, never a standing remote desktop.
+The password is never logged or placed on a command line; it reaches
+x11vnc through a `0600` file that x11vnc deletes right after reading.
 
 ## Commands and user guide
 
@@ -484,6 +531,7 @@ queued(parent, pre-expansion) -> failed (link resolution failed)
 | Item "interrupted" after a restart | The process stopped mid-download; resubmit the link if you still want it. |
 | Delivered files above ~50 MB fail | Telegram's bot upload limit; `TELEGRAM_UPLOAD_LIMIT_MB` makes the failure message explicit. Lossless FLAC can exceed it — consider the `HIGH`/`LOSSLESS` tiers or shorter items. |
 | `data/mornye` grew after upgrades | Mornye caches live there; see Mornye's own docs for cache cleanup. Back it up with the DB. |
+| Repeated "verification paused" on gateway providers | The signed-session Turnstile auto-click is not verifying (often host-IP distrust). Wait out the cooldown, then use the [temporary VNC window](#temporary-vnc-window-for-manual-verification) to click it manually once. Do not retry in a loop — failures extend the cooldown. |
 
 ## Shutdown
 

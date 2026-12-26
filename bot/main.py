@@ -24,7 +24,9 @@ poller) - this project is single-instance by design.
 from __future__ import annotations
 
 import asyncio
+import atexit
 import logging
+import os
 import sys
 from pathlib import Path
 
@@ -40,6 +42,7 @@ from bot.logsetup import setup_logging
 from bot.mornye import RealMornyeAdapter
 from bot.repo import Repository
 from bot.service import JobService
+from bot.vnc import TemporaryVncServer, VncConfigurationError, parse_vnc_settings
 from bot.worker import Worker, purge_temp_dir
 
 
@@ -97,12 +100,38 @@ async def main() -> None:
         print(f"\n{hint} Then start again.", file=sys.stderr)
         raise SystemExit(2)
 
+    # Temporary VNC debugging window (bot/vnc.py): only when the operator
+    # set VNC_PASSWORD.  Parsed before logging so the password joins the
+    # redaction list; started before the Mornye adapter so DISPLAY /
+    # TS_DEBUG_VISIBLE are exported before the solver is ever imported.
+    try:
+        vnc_settings = parse_vnc_settings(os.environ)
+    except VncConfigurationError as exc:
+        print(f"Configuration problem:\n\n{exc}", file=sys.stderr)
+        raise SystemExit(2) from exc
+
     setup_logging(
         cfg.log_level,
         secrets=(cfg.telegram_bot_token,)
-        + ((cfg.telegram_proxy_url,) if cfg.telegram_proxy_url else ()),
+        + ((cfg.telegram_proxy_url,) if cfg.telegram_proxy_url else ())
+        + ((vnc_settings.password,) if vnc_settings else ()),
     )
     logger.info("starting mornye-telegram-bot %s (single instance)", bot.__version__)
+
+    vnc_server: TemporaryVncServer | None = None
+    if vnc_settings is not None:
+        vnc_server = TemporaryVncServer(vnc_settings)
+        try:
+            vnc_server.start()
+        except Exception as exc:
+            # Fail fast: the operator explicitly asked for the manual
+            # window; polling without it would invite a test link that
+            # burns another gateway verification cooldown.
+            logger.error("temporary VNC window failed to start: %s", exc)
+            raise SystemExit(2) from exc
+        # Backstop for startup-failure exits below; the normal shutdown
+        # path stops it explicitly and stop() is idempotent.
+        atexit.register(vnc_server.stop)
     if cfg.telegram_proxy_url:
         # The URL itself is never logged - it may contain credentials.
         logger.info("Telegram traffic is routed through the configured proxy")
@@ -235,6 +264,8 @@ async def main() -> None:
         await bot_instance.session.close()
         await repo.close()
         purge_temp_dir(cfg.download_temp_dir)
+        if vnc_server is not None:
+            vnc_server.stop()
         logger.info("shutdown complete")
 
 

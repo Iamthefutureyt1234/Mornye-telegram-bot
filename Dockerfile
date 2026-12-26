@@ -20,8 +20,12 @@ COPY --from=node /usr/local/bin/node /usr/local/bin/node
 # (qobuz-web, deezer, ...) verify the device through a Turnstile challenge
 # solved in a real Chromium. Without it verification fails and the gateway
 # pauses the provider ("verification paused after a failed attempt").
+# x11vnc is only for the opt-in temporary VNC debugging window
+# (VNC_PASSWORD, see bot/vnc.py): it lets the operator click that
+# Turnstile checkbox by hand on the server when Cloudflare distrusts the
+# host IP. It never runs unless VNC_PASSWORD is set.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends chromium xvfb \
+    && apt-get install -y --no-install-recommends chromium xvfb x11vnc \
     && rm -rf /var/lib/apt/lists/*
 # NOTE: do not set CHROME_PATH to the apt Chromium: Mornye prefers its
 # anti-fingerprint CloakBrowser for Turnstile verification and only uses

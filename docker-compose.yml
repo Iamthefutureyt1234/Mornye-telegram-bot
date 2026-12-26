@@ -19,6 +19,11 @@ services:
     volumes:
       # All durable state: bot database + Mornye extensions/state/cache.
       - ./data:/app/data
+    # No ports in normal operation. Only while the temporary VNC debugging
+    # window is enabled (VNC_PASSWORD in .env, README "Temporary VNC
+    # window"), publish its port - loopback + SSH tunnel preferred:
+    # ports:
+    #   - "127.0.0.1:5901:5901"
     # Explicit single instance (documented for anyone tempted to scale it).
     deploy:
       replicas: 1
