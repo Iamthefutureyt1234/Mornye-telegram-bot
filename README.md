@@ -442,7 +442,7 @@ debugging aid on a throwaway password, never a standing remote desktop.
 The password is never logged or placed on a command line; it reaches
 x11vnc through a `0600` file that x11vnc deletes right after reading.
 
-## Optional personal proxy (Shadowsocks via sing-box)
+## Optional personal proxy (Shadowsocks / VLESS-WS via sing-box)
 
 Setting `PROXY_ENABLED=true` and a fresh random `PROXY_PASSWORD`
 (16+ characters, no spaces) starts a personal Shadowsocks server
@@ -454,6 +454,13 @@ sing-box through a `0600` config file removed on shutdown.
 Client link format (Hiddify, sing-box, Shadowsocks clients):
 `ss://aes-256-gcm:<PROXY_PASSWORD>@<host>:<port>#mornye-proxy`
 URL-encode the password in the link if it contains special characters.
+
+**VLESS over WebSocket** (when raw TCP to the host is filtered but an
+HTTPS domain fronts the same port): set `PROXY_MODE=vless-ws` and a
+fresh random `PROXY_UUID` (optional `PROXY_WS_PATH`, default `/ws`)
+instead of the password. Client link through the HTTPS domain:
+`vless://<PROXY_UUID>@<domain>:443?encryption=none&security=tls&type=ws&host=<domain>&path=%2Fws#mornye-vless`
+(no TLS on the sing-box side; the fronting domain terminates it).
 
 **Single-port conflict:** on hosts allocating one public port (e.g.
 Altare) the proxy and the temporary VNC window share that port and

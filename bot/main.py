@@ -131,7 +131,7 @@ async def main() -> None:
         secrets=(cfg.telegram_bot_token,)
         + ((cfg.telegram_proxy_url,) if cfg.telegram_proxy_url else ())
         + ((vnc_settings.password,) if vnc_settings else ())
-        + ((proxy_settings.password,) if proxy_settings else ()),
+        + ((proxy_settings.secret,) if proxy_settings else ()),
     )
     logger.info("starting mornye-telegram-bot %s (single instance)", bot.__version__)
 

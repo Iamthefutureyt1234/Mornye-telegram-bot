@@ -1,7 +1,10 @@
-"""Optional personal Shadowsocks proxy (sing-box) beside the bot.
+"""Optional personal proxy (sing-box) beside the bot.
 
-Opt-in only: nothing runs unless ``PROXY_ENABLED`` is truthy AND
-``PROXY_PASSWORD`` is set.  The password comes from the environment,
+Modes: ``shadowsocks`` (default, raw TCP/UDP) and ``vless-ws``
+(VLESS over WebSocket, for hosts fronted by an HTTPS domain/CDN where
+raw TCP is filtered).  Opt-in only: nothing runs unless
+``PROXY_ENABLED`` is truthy AND the mode secret is set
+(``PROXY_PASSWORD`` for Shadowsocks, ``PROXY_UUID`` for VLESS).  The password comes from the environment,
 is never logged, never put on a command line, and reaches sing-box
 through a ``0600`` config file in a ``0700`` temp directory that is
 removed on shutdown.
@@ -26,6 +29,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -35,6 +39,10 @@ logger = logging.getLogger("bot.proxy")
 DEFAULT_PROXY_PORT = 26649
 DEFAULT_METHOD = "aes-256-gcm"
 ALLOWED_METHODS = ("aes-256-gcm", "aes-128-gcm", "chacha20-ietf-poly1305")
+DEFAULT_MODE = "shadowsocks"
+_MODE_ALIASES = {"shadowsocks": "shadowsocks", "ss": "shadowsocks",
+                 "vless-ws": "vless-ws", "vless": "vless-ws"}
+DEFAULT_WS_PATH = "/ws"
 _TRUTHY = {"1", "true", "yes", "on"}
 
 
@@ -44,9 +52,16 @@ class ProxyConfigurationError(Exception):
 
 @dataclass(frozen=True)
 class ProxySettings:
-    password: str = field(repr=False)
+    password: str = field(default="", repr=False)
     port: int = DEFAULT_PROXY_PORT
     method: str = DEFAULT_METHOD
+    mode: str = DEFAULT_MODE
+    uuid: str = field(default="", repr=False)
+    ws_path: str = DEFAULT_WS_PATH
+
+    @property
+    def secret(self) -> str:
+        return self.uuid if self.mode == "vless-ws" else self.password
 
 
 def _parse_port(raw: str, key: str) -> int:
@@ -67,40 +82,77 @@ def parse_proxy_settings(env: Mapping[str, str]) -> ProxySettings | None:
                 "PROXY_ENABLED must be true/false (or 1/0, yes/no, on/off)."
             )
         return None
-    password = env.get("PROXY_PASSWORD", "") or ""
-    if len(password) < 16 or password != password.strip() or " " in password:
+    mode_raw = (env.get("PROXY_MODE", "") or DEFAULT_MODE).strip().lower()
+    if mode_raw not in _MODE_ALIASES:
         raise ProxyConfigurationError(
-            "PROXY_ENABLED is set but PROXY_PASSWORD is missing or weak: "
-            "use a fresh random password of at least 16 characters, "
-            "without spaces."
+            "PROXY_MODE must be shadowsocks (default) or vless-ws."
         )
-    method = (env.get("PROXY_METHOD", "") or DEFAULT_METHOD).strip()
-    if method not in ALLOWED_METHODS:
-        raise ProxyConfigurationError(
-            f"PROXY_METHOD must be one of {', '.join(ALLOWED_METHODS)}."
-        )
+    mode = _MODE_ALIASES[mode_raw]
+    password = ""
+    user_uuid = ""
+    method = DEFAULT_METHOD
+    ws_path = DEFAULT_WS_PATH
+    if mode == "vless-ws":
+        raw_uuid = (env.get("PROXY_UUID", "") or "").strip()
+        try:
+            user_uuid = str(uuid.UUID(raw_uuid))
+        except (ValueError, AttributeError, TypeError):
+            raise ProxyConfigurationError(
+                "PROXY_MODE=vless-ws requires PROXY_UUID set to a fresh "
+                "random UUID (generate one, e.g. uuidgen)."
+            ) from None
+        ws_path = (env.get("PROXY_WS_PATH", "") or DEFAULT_WS_PATH).strip()
+        if (not ws_path.startswith("/") or " " in ws_path
+                or "?" in ws_path or "#" in ws_path or len(ws_path) > 128):
+            raise ProxyConfigurationError(
+                "PROXY_WS_PATH must be a URL path like /ws (no spaces, "
+                "query or fragment)."
+            )
+    else:
+        password = env.get("PROXY_PASSWORD", "") or ""
+        if len(password) < 16 or password != password.strip() or " " in password:
+            raise ProxyConfigurationError(
+                "PROXY_ENABLED is set but PROXY_PASSWORD is missing or weak: "
+                "use a fresh random password of at least 16 characters, "
+                "without spaces."
+            )
+        method = (env.get("PROXY_METHOD", "") or DEFAULT_METHOD).strip()
+        if method not in ALLOWED_METHODS:
+            raise ProxyConfigurationError(
+                f"PROXY_METHOD must be one of {', '.join(ALLOWED_METHODS)}."
+            )
     for key in ("PROXY_PORT", "VNC_PORT", "PORT"):
         if (env.get(key, "") or "").strip():
             port = _parse_port(env[key], key)
             break
     else:
         port = DEFAULT_PROXY_PORT
-    return ProxySettings(password=password, port=port, method=method)
+    return ProxySettings(password=password, port=port, method=method,
+                         mode=mode, uuid=user_uuid, ws_path=ws_path)
 
 
 def build_sing_box_config(settings: ProxySettings) -> dict:
+    if settings.mode == "vless-ws":
+        inbound = {
+            "type": "vless",
+            "tag": "vless-ws-in",
+            "listen": "0.0.0.0",
+            "listen_port": settings.port,
+            "users": [{"uuid": settings.uuid}],
+            "transport": {"type": "ws", "path": settings.ws_path},
+        }
+    else:
+        inbound = {
+            "type": "shadowsocks",
+            "tag": "ss-in",
+            "listen": "0.0.0.0",
+            "listen_port": settings.port,
+            "method": settings.method,
+            "password": settings.password,
+        }
     return {
         "log": {"level": "warn", "timestamp": True},
-        "inbounds": [
-            {
-                "type": "shadowsocks",
-                "tag": "ss-in",
-                "listen": "0.0.0.0",
-                "listen_port": settings.port,
-                "method": settings.method,
-                "password": settings.password,
-            }
-        ],
+        "inbounds": [inbound],
         "outbounds": [{"type": "direct", "tag": "direct"}],
     }
 
@@ -161,9 +213,9 @@ class ProxyServer:
             try:
                 with self._connect(("127.0.0.1", self._settings.port), timeout=0.5):
                     logger.info(
-                        "personal Shadowsocks proxy listening on port %d (%s)",
+                        "personal %s proxy listening on port %d",
+                        self._settings.mode,
                         self._settings.port,
-                        self._settings.method,
                     )
                     return
             except OSError:

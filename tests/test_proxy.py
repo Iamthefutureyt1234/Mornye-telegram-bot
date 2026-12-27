@@ -102,3 +102,34 @@ def test_missing_binary_fails_fast():
     server = ProxyServer(s, which=lambda _: None)
     with pytest.raises(RuntimeError):
         server.start()
+
+
+UUID = "123e4567-e89b-12d3-a456-426614174000"
+
+
+def test_vless_ws_requires_uuid_and_builds_config():
+    with pytest.raises(ProxyConfigurationError):
+        parse_proxy_settings({"PROXY_ENABLED": "on", "PROXY_MODE": "vless-ws"})
+    with pytest.raises(ProxyConfigurationError):
+        parse_proxy_settings({"PROXY_ENABLED": "on", "PROXY_MODE": "vless-ws",
+                              "PROXY_UUID": "not-a-uuid"})
+    with pytest.raises(ProxyConfigurationError):
+        parse_proxy_settings({"PROXY_ENABLED": "on", "PROXY_MODE": "bogus",
+                              "PROXY_PASSWORD": PW})
+    s = parse_proxy_settings({"PROXY_ENABLED": "on", "PROXY_MODE": "vless-ws",
+                              "PROXY_UUID": UUID})
+    assert s.mode == "vless-ws" and s.ws_path == "/ws" and s.port == 26649
+    assert UUID not in repr(s)
+    inbound = build_sing_box_config(s)["inbounds"][0]
+    assert inbound["type"] == "vless"
+    assert inbound["users"] == [{"uuid": UUID}]
+    assert inbound["transport"] == {"type": "ws", "path": "/ws"}
+
+
+def test_vless_ws_custom_path_validation():
+    s = parse_proxy_settings({"PROXY_ENABLED": "on", "PROXY_MODE": "vless",
+                              "PROXY_UUID": UUID, "PROXY_WS_PATH": "/abc"})
+    assert s.ws_path == "/abc"
+    with pytest.raises(ProxyConfigurationError):
+        parse_proxy_settings({"PROXY_ENABLED": "on", "PROXY_MODE": "vless-ws",
+                              "PROXY_UUID": UUID, "PROXY_WS_PATH": "no-slash"})
