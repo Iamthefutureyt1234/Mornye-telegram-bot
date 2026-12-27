@@ -470,7 +470,12 @@ re-enable the proxy and remove `VNC_PASSWORD`.
 
 **Telegram MTProto proxy (fake-TLS):** setting `MTPROXY_ENABLED=true`
 and `MTPROXY_SECRET` (from `mtg generate-secret --hex <domain>`, where
-the domain plausibly matches this host's IP and answers HTTPS) starts
+the domain is a real HTTPS site related to this host (on Altare use
+`altare.gg`, NOT the `*.go.altare.global` HTTPS-front domain: its
+Cloudflare IP does not match the raw-TCP allocation host, so the
+fake-TLS SNI/IP pair is mismatched and easily blocked; note fake-TLS
+on a non-443 port can still be filtered, unlike VLESS-WS over real
+HTTPS/443)) starts
 an mtg MTProto proxy beside the bot. sing-box cannot speak MTProto, so
 this is a second process needing raw TCP. On a single-public-port host
 it shares the port with the **VLESS-WS** proxy: a demultiplexer peeks

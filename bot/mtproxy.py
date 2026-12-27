@@ -87,6 +87,13 @@ def parse_mtproxy_settings(env: Mapping[str, str]) -> MtProxySettings | None:
             "MTPROXY_SECRET does not embed a valid fronting domain; "
             "regenerate it with 'mtg generate-secret --hex <domain>'."
         )
+    if domain.endswith(".go.altare.global"):
+        logger.warning(
+            "MTPROXY_SECRET fronts %s, an Altare HTTPS-front domain whose "
+            "DNS/Cloudflare IP does not match the raw-TCP host clients "
+            "connect to; SNI/IP mismatch is easily detected/blocked. "
+            "Regenerate the secret for a real HTTPS domain related to "
+            "the host (e.g. altare.gg) or the public host itself.", domain)
     declared = (env.get("MTPROXY_DOMAIN", "") or "").strip().lower()
     if declared and declared != domain:
         raise MtProxyConfigurationError(
