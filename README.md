@@ -468,6 +468,18 @@ cannot run together; startup refuses both on the same port. For a
 manual VNC verification, remove `PROXY_ENABLED`, restart, verify, then
 re-enable the proxy and remove `VNC_PASSWORD`.
 
+**Telegram MTProto proxy (fake-TLS):** setting `MTPROXY_ENABLED=true`
+and `MTPROXY_SECRET` (from `mtg generate-secret --hex <domain>`, where
+the domain plausibly matches this host's IP and answers HTTPS) starts
+an mtg MTProto proxy beside the bot. sing-box cannot speak MTProto, so
+this is a second process needing raw TCP. On a single-public-port host
+it shares the port with the **VLESS-WS** proxy: a demultiplexer peeks
+at the first bytes (TLS ClientHello `0x16` vs plain HTTP from the HTTPS
+front) and splices each connection to the right internal listener.
+It cannot share with Shadowsocks (indistinguishable first bytes) or
+the VNC window; startup refuses those combinations. Client link:
+`tg://proxy?server=<host>&port=<port>&secret=<MTPROXY_SECRET>`.
+
 
 ## Commands and user guide
 

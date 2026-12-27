@@ -11,6 +11,10 @@ FROM node:22-bookworm-slim AS node
 # It never runs unless PROXY_ENABLED + PROXY_PASSWORD are set.
 FROM ghcr.io/sagernet/sing-box:v1.12.12 AS singbox
 
+# mtg for the opt-in Telegram MTProto fake-TLS proxy (bot/mtproxy.py).
+# It never runs unless MTPROXY_ENABLED + MTPROXY_SECRET are set.
+FROM nineseconds/mtg:2.2.8 AS mtg
+
 FROM python:3.12-slim
 
 ENV PYTHONUNBUFFERED=1 \
@@ -20,6 +24,7 @@ ENV PYTHONUNBUFFERED=1 \
 # Node.js runtime for Mornye JS extensions (binary only; no npm needed).
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
 COPY --from=singbox /usr/local/bin/sing-box /usr/local/bin/sing-box
+COPY --from=mtg /mtg /usr/local/bin/mtg
 
 # Chromium for Mornye's signed-session browser solver: gateway providers
 # (qobuz-web, deezer, ...) verify the device through a Turnstile challenge

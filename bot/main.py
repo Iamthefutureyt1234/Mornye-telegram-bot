@@ -40,6 +40,14 @@ from bot.delivery import TelegramDelivery, authorize_bot, build_bot
 from bot.handlers import build_dispatcher
 from bot.logsetup import setup_logging
 from bot.mornye import RealMornyeAdapter
+from dataclasses import replace as _dc_replace
+
+from bot.mtproxy import (
+    MtProxyConfigurationError,
+    MtProxyServer,
+    TcpDemux,
+    parse_mtproxy_settings,
+)
 from bot.proxy import ProxyConfigurationError, ProxyServer, parse_proxy_settings
 from bot.repo import Repository
 from bot.service import JobService
@@ -108,20 +116,55 @@ async def main() -> None:
     try:
         vnc_settings = parse_vnc_settings(os.environ)
         proxy_settings = parse_proxy_settings(os.environ)
-    except (VncConfigurationError, ProxyConfigurationError) as exc:
+        mtproxy_settings = parse_mtproxy_settings(os.environ)
+    except (VncConfigurationError, ProxyConfigurationError,
+            MtProxyConfigurationError) as exc:
         print(f"Configuration problem:\n\n{exc}", file=sys.stderr)
         raise SystemExit(2) from exc
-    if (
-        vnc_settings is not None
-        and proxy_settings is not None
-        and vnc_settings.port == proxy_settings.port
-    ):
+    # Single-public-port sharing: VLESS-WS (plain HTTP behind the HTTPS
+    # front) and MTProto fake-TLS (TLS ClientHello) demultiplex by first
+    # bytes; Shadowsocks and VNC cannot share.
+    demux_plan = None
+    if (proxy_settings is not None and mtproxy_settings is not None
+            and proxy_settings.port == mtproxy_settings.port):
+        if proxy_settings.mode != "vless-ws":
+            print(
+                "Configuration problem:\n\nThe MTProto proxy and the "
+                "Shadowsocks proxy both want port "
+                f"{proxy_settings.port} and cannot be demultiplexed. Use "
+                "PROXY_MODE=vless-ws to share the port, give MTPROXY_PORT "
+                "its own public allocation, or disable one of them.",
+                file=sys.stderr,
+            )
+            raise SystemExit(2)
+        public = proxy_settings.port
+        if public > 65533:
+            print("Configuration problem:\n\nPort too high to demultiplex.",
+                  file=sys.stderr)
+            raise SystemExit(2)
+        demux_plan = (public, public + 1, public + 2)
+        proxy_settings = _dc_replace(proxy_settings, port=public + 1,
+                                     listen_host="127.0.0.1")
+        mtproxy_settings = _dc_replace(mtproxy_settings, port=public + 2,
+                                       listen_host="127.0.0.1")
+    for other, label in ((proxy_settings, "personal proxy"),
+                         (mtproxy_settings, "MTProto proxy")):
+        if (vnc_settings is not None and other is not None
+                and vnc_settings.port == other.port):
+            print(
+                "Configuration problem:\n\nThe temporary VNC window and "
+                f"the {label} both want port {other.port}. On a "
+                "single-public-port host they cannot run together: remove "
+                "PROXY_ENABLED/MTPROXY_ENABLED for the VNC restart, then "
+                "re-enable afterwards.",
+                file=sys.stderr,
+            )
+            raise SystemExit(2)
+    if demux_plan and vnc_settings is not None and vnc_settings.port == demux_plan[0]:
         print(
-            "Configuration problem:\n\nThe temporary VNC window and the "
-            "personal proxy both want port "
-            f"{proxy_settings.port}. On a single-public-port host they "
-            "cannot run together: remove PROXY_ENABLED for the VNC "
-            "restart, then re-enable it afterwards.",
+            "Configuration problem:\n\nThe temporary VNC window wants the "
+            f"shared proxy port {demux_plan[0]}; disable the proxies for "
+            "the VNC restart.",
             file=sys.stderr,
         )
         raise SystemExit(2)
@@ -131,7 +174,8 @@ async def main() -> None:
         secrets=(cfg.telegram_bot_token,)
         + ((cfg.telegram_proxy_url,) if cfg.telegram_proxy_url else ())
         + ((vnc_settings.password,) if vnc_settings else ())
-        + ((proxy_settings.secret,) if proxy_settings else ()),
+        + ((proxy_settings.secret,) if proxy_settings else ())
+        + ((mtproxy_settings.secret,) if mtproxy_settings else ()),
     )
     logger.info("starting mornye-telegram-bot %s (single instance)", bot.__version__)
 
@@ -158,6 +202,25 @@ async def main() -> None:
             logger.error("personal proxy failed to start: %s", exc)
             raise SystemExit(2) from exc
         atexit.register(proxy_server.stop)
+    mtproxy_server: MtProxyServer | None = None
+    if mtproxy_settings is not None:
+        mtproxy_server = MtProxyServer(mtproxy_settings)
+        try:
+            mtproxy_server.start()
+        except Exception as exc:
+            logger.error("MTProto proxy failed to start: %s", exc)
+            raise SystemExit(2) from exc
+        atexit.register(mtproxy_server.stop)
+    demux: TcpDemux | None = None
+    if demux_plan is not None:
+        demux = TcpDemux(demux_plan[0], http_port=demux_plan[1],
+                         mtproxy_port=demux_plan[2])
+        try:
+            demux.start()
+        except Exception as exc:
+            logger.error("port demultiplexer failed to start: %s", exc)
+            raise SystemExit(2) from exc
+        atexit.register(demux.stop)
     if cfg.telegram_proxy_url:
         # The URL itself is never logged - it may contain credentials.
         logger.info("Telegram traffic is routed through the configured proxy")
@@ -294,6 +357,10 @@ async def main() -> None:
             vnc_server.stop()
         if proxy_server is not None:
             proxy_server.stop()
+        if mtproxy_server is not None:
+            mtproxy_server.stop()
+        if demux is not None:
+            demux.stop()
         logger.info("shutdown complete")
 
 

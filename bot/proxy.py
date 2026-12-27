@@ -58,6 +58,7 @@ class ProxySettings:
     mode: str = DEFAULT_MODE
     uuid: str = field(default="", repr=False)
     ws_path: str = DEFAULT_WS_PATH
+    listen_host: str = "0.0.0.0"
 
     @property
     def secret(self) -> str:
@@ -136,7 +137,7 @@ def build_sing_box_config(settings: ProxySettings) -> dict:
         inbound = {
             "type": "vless",
             "tag": "vless-ws-in",
-            "listen": "0.0.0.0",
+            "listen": settings.listen_host,
             "listen_port": settings.port,
             "users": [{"uuid": settings.uuid}],
             "transport": {"type": "ws", "path": settings.ws_path},
@@ -145,7 +146,7 @@ def build_sing_box_config(settings: ProxySettings) -> dict:
         inbound = {
             "type": "shadowsocks",
             "tag": "ss-in",
-            "listen": "0.0.0.0",
+            "listen": settings.listen_host,
             "listen_port": settings.port,
             "method": settings.method,
             "password": settings.password,
