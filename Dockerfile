@@ -7,6 +7,10 @@
 # The Node binary is copied from the official node image instead.
 FROM node:22-bookworm-slim AS node
 
+# sing-box for the opt-in personal Shadowsocks proxy (bot/proxy.py).
+# It never runs unless PROXY_ENABLED + PROXY_PASSWORD are set.
+FROM ghcr.io/sagernet/sing-box:v1.12.12 AS singbox
+
 FROM python:3.12-slim
 
 ENV PYTHONUNBUFFERED=1 \
@@ -15,6 +19,7 @@ ENV PYTHONUNBUFFERED=1 \
 
 # Node.js runtime for Mornye JS extensions (binary only; no npm needed).
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
+COPY --from=singbox /usr/local/bin/sing-box /usr/local/bin/sing-box
 
 # Chromium for Mornye's signed-session browser solver: gateway providers
 # (qobuz-web, deezer, ...) verify the device through a Turnstile challenge

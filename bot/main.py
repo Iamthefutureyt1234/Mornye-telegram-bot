@@ -40,6 +40,7 @@ from bot.delivery import TelegramDelivery, authorize_bot, build_bot
 from bot.handlers import build_dispatcher
 from bot.logsetup import setup_logging
 from bot.mornye import RealMornyeAdapter
+from bot.proxy import ProxyConfigurationError, ProxyServer, parse_proxy_settings
 from bot.repo import Repository
 from bot.service import JobService
 from bot.vnc import TemporaryVncServer, VncConfigurationError, parse_vnc_settings
@@ -106,15 +107,31 @@ async def main() -> None:
     # TS_DEBUG_VISIBLE are exported before the solver is ever imported.
     try:
         vnc_settings = parse_vnc_settings(os.environ)
-    except VncConfigurationError as exc:
+        proxy_settings = parse_proxy_settings(os.environ)
+    except (VncConfigurationError, ProxyConfigurationError) as exc:
         print(f"Configuration problem:\n\n{exc}", file=sys.stderr)
         raise SystemExit(2) from exc
+    if (
+        vnc_settings is not None
+        and proxy_settings is not None
+        and vnc_settings.port == proxy_settings.port
+    ):
+        print(
+            "Configuration problem:\n\nThe temporary VNC window and the "
+            "personal proxy both want port "
+            f"{proxy_settings.port}. On a single-public-port host they "
+            "cannot run together: remove PROXY_ENABLED for the VNC "
+            "restart, then re-enable it afterwards.",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
 
     setup_logging(
         cfg.log_level,
         secrets=(cfg.telegram_bot_token,)
         + ((cfg.telegram_proxy_url,) if cfg.telegram_proxy_url else ())
-        + ((vnc_settings.password,) if vnc_settings else ()),
+        + ((vnc_settings.password,) if vnc_settings else ())
+        + ((proxy_settings.password,) if proxy_settings else ()),
     )
     logger.info("starting mornye-telegram-bot %s (single instance)", bot.__version__)
 
@@ -132,6 +149,15 @@ async def main() -> None:
         # Backstop for startup-failure exits below; the normal shutdown
         # path stops it explicitly and stop() is idempotent.
         atexit.register(vnc_server.stop)
+    proxy_server: ProxyServer | None = None
+    if proxy_settings is not None:
+        proxy_server = ProxyServer(proxy_settings)
+        try:
+            proxy_server.start()
+        except Exception as exc:
+            logger.error("personal proxy failed to start: %s", exc)
+            raise SystemExit(2) from exc
+        atexit.register(proxy_server.stop)
     if cfg.telegram_proxy_url:
         # The URL itself is never logged - it may contain credentials.
         logger.info("Telegram traffic is routed through the configured proxy")
@@ -266,6 +292,8 @@ async def main() -> None:
         purge_temp_dir(cfg.download_temp_dir)
         if vnc_server is not None:
             vnc_server.stop()
+        if proxy_server is not None:
+            proxy_server.stop()
         logger.info("shutdown complete")
 
 

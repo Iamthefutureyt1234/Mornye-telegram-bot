@@ -442,6 +442,26 @@ debugging aid on a throwaway password, never a standing remote desktop.
 The password is never logged or placed on a command line; it reaches
 x11vnc through a `0600` file that x11vnc deletes right after reading.
 
+## Optional personal proxy (Shadowsocks via sing-box)
+
+Setting `PROXY_ENABLED=true` and a fresh random `PROXY_PASSWORD`
+(16+ characters, no spaces) starts a personal Shadowsocks server
+(sing-box, `aes-256-gcm` by default) beside the bot, exiting from the
+host's IP. Port precedence: `PROXY_PORT`, then `VNC_PORT`, then the
+platform `PORT`, else `26649`. The password is never logged and reaches
+sing-box through a `0600` config file removed on shutdown.
+
+Client link format (Hiddify, sing-box, Shadowsocks clients):
+`ss://aes-256-gcm:<PROXY_PASSWORD>@<host>:<port>#mornye-proxy`
+URL-encode the password in the link if it contains special characters.
+
+**Single-port conflict:** on hosts allocating one public port (e.g.
+Altare) the proxy and the temporary VNC window share that port and
+cannot run together; startup refuses both on the same port. For a
+manual VNC verification, remove `PROXY_ENABLED`, restart, verify, then
+re-enable the proxy and remove `VNC_PASSWORD`.
+
+
 ## Commands and user guide
 
 | Command | What it does |
